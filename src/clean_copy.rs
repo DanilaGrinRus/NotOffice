@@ -199,7 +199,7 @@ fn validate_clean_package(
     };
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
         if !allowed(&name) {
             return Err(DocxError::UnsafeSave(format!(
                 "clean DOCX contains an unexpected part: {name}"
@@ -657,7 +657,7 @@ mod tests {
         );
         let mut zip = ZipArchive::new(std::fs::File::open(&destination).unwrap()).unwrap();
         let names = (0..zip.len())
-            .map(|i| zip.by_index(i).unwrap().name().to_string())
+            .map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned())
             .collect::<Vec<_>>();
         assert!(names.iter().all(|name| name == "[Content_Types].xml"
             || name == "_rels/.rels"
@@ -746,7 +746,7 @@ mod tests {
             let mut zip = ZipArchive::new(std::fs::File::open(&source).unwrap()).unwrap();
             for index in 0..zip.len() {
                 let mut entry = zip.by_index(index).unwrap();
-                let name = entry.name().to_string();
+                let name = entry.name().unwrap().into_owned();
                 let mut bytes = Vec::new();
                 entry.read_to_end(&mut bytes).unwrap();
                 entries.push((name, bytes));
@@ -778,7 +778,7 @@ mod tests {
         clean_docx(&source, &package, &destination).unwrap();
         let mut zip = ZipArchive::new(std::fs::File::open(&destination).unwrap()).unwrap();
         let names = (0..zip.len())
-            .map(|i| zip.by_index(i).unwrap().name().to_string())
+            .map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned())
             .collect::<Vec<_>>();
         assert!(!names.iter().any(|name| name.contains("vba")));
         if let Ok(mut rels) = zip.by_name("word/_rels/document.xml.rels") {

@@ -65,7 +65,7 @@
 
 ## Проверки и границы доказательств
 
-На 1.0.5: fmt/check/test/clippy/release — PASS, **288 passed, 8 ignored**. Открытие и
+На 1.0.5: fmt/check/test/clippy/release — PASS, **290 passed, 8 ignored**. Открытие и
 экспорт PDF проверены на реальном документе. Полный ручной GUI-прогон и печать на
 бумаге — NOT VERIFIED. Записи о 1.0.4 ниже — история.
 

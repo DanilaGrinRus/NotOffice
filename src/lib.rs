@@ -35,3 +35,4 @@ pub mod worker_job;
 pub mod worker_sandbox;
 pub mod xls;
 pub mod xlsx;
+mod xml_text;

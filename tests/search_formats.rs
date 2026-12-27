@@ -318,15 +318,20 @@ fn docx_replace_save_reopen_keeps_empty_runs_styles_and_all_other_package_parts(
         for part in 0..before.len() {
             use std::io::Read;
             let mut input = before.by_index(part).unwrap();
-            let mut output = after.by_name(input.name()).unwrap();
+            let mut output = after.by_name(&input.name().unwrap()).unwrap();
             let mut original_bytes = Vec::new();
             let mut saved_bytes = Vec::new();
             input.read_to_end(&mut original_bytes).unwrap();
             output.read_to_end(&mut saved_bytes).unwrap();
-            if input.name() == "word/document.xml" {
+            if input.name().unwrap() == "word/document.xml" {
                 assert!(String::from_utf8(saved_bytes).unwrap().contains("<w:b/>"));
             } else {
-                assert_eq!(original_bytes, saved_bytes, "part {} changed", input.name());
+                assert_eq!(
+                    original_bytes,
+                    saved_bytes,
+                    "part {} changed",
+                    input.name().unwrap()
+                );
             }
         }
     }

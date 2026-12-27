@@ -1,6 +1,7 @@
 use crate::docx_style::{flag, ListCounters, ParaProps, RunProps, StyleSheet};
+use crate::xml_text::text_part;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
-use quick_xml::{Reader, Writer};
+use quick_xml::{Reader, Writer, XmlVersion};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -692,7 +693,7 @@ impl DocxPackage {
 
         for index in 0..source_zip.len() {
             let mut entry = source_zip.by_index(index)?;
-            let name = entry.name().to_owned();
+            let name = entry.name()?.into_owned();
             if is_active_docx_part(&name) {
                 // Never propagate macros, embedded OLE/scripts or active UI
                 // payloads through a normal Save. The clean-copy path creates
@@ -746,7 +747,7 @@ fn xml_attribute(event: &BytesStart<'_>, name: &[u8]) -> Option<String> {
         (attribute.key.as_ref() == name)
             .then(|| {
                 attribute
-                    .unescape_value()
+                    .normalized_value(XmlVersion::Implicit1_0)
                     .ok()
                     .map(|value| value.into_owned())
             })
@@ -997,13 +998,13 @@ fn validate_package<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<(), D
     let mut total_uncompressed = 0_u64;
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
-        let name = entry.name();
-        if !is_safe_package_part(name) {
+        let name = entry.name()?.into_owned();
+        if !is_safe_package_part(&name) {
             return Err(DocxError::InvalidPackage(format!(
                 "unsafe part name {name:?}"
             )));
         }
-        if !names.insert(name.to_owned()) {
+        if !names.insert(name.clone()) {
             return Err(DocxError::InvalidPackage(format!(
                 "duplicate part name {name:?}"
             )));
@@ -1481,10 +1482,11 @@ fn parse_styled_document(xml: &[u8], sheet: &StyleSheet) -> Result<DocumentModel
                 }
                 _ => {}
             },
-            Event::Text(text) if in_text => {
-                let value = text
-                    .unescape()
-                    .map_err(|error| DocxError::InvalidDocumentXml(error.to_string()))?;
+            event @ (Event::Text(_) | Event::GeneralRef(_)) if in_text => {
+                let value = text_part(&event)
+                    .transpose()
+                    .map_err(DocxError::InvalidDocumentXml)?
+                    .unwrap_or_default();
                 if let Some(fragment) = open_paragraphs
                     .last()
                     .and_then(|frame| paragraphs[frame.index].fragments.last_mut())
@@ -1637,7 +1639,7 @@ pub fn rewrite_text_nodes(
                     writer.write_event(event)?;
                 }
             }
-            Event::Text(_) | Event::CData(_) if in_text => {}
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) if in_text => {}
             Event::Eof => break,
             other => writer.write_event(other)?,
         }
@@ -2682,5 +2684,33 @@ mod tests {
         assert_eq!(edited("ОдZри"), ["ОдZ", "", "ри"]);
         assert_eq!(edited(""), ["", "", ""]);
         assert_eq!(edited("Один два\u{b} три"), ["Один ", "два", " три"]);
+    }
+
+    #[test]
+    fn xml_entities_survive_reading_editing_and_saving() {
+        let source =
+            "A &amp; B &lt;c&gt; &quot;d&quot; &apos;&#1071;&#x416; <![CDATA[<x> & y]]>&amp;amp;";
+        let decoded = "A & B <c> \"d\" 'ЯЖ <x> & y&amp;";
+        let (_folder, mut package) = package_with(
+            &format!(
+                r#"<w:p><w:r><w:t>{source}</w:t></w:r><w:r><w:instrText>IF 1 &lt; 2 &amp; 3</w:instrText></w:r><w:r><w:t>&amp;</w:t></w:r></w:p>"#
+            ),
+            &[],
+        );
+        assert_eq!(package.model.fragment(0).unwrap().text, decoded);
+        assert_eq!(package.model.fragment(1).unwrap().text, "&");
+        let path = package.source_path().to_path_buf();
+        // Repeated saves must neither drop, double nor re-escape entities.
+        for _ in 0..3 {
+            package.save(&path).unwrap();
+            assert_eq!(package.model.paragraphs[0].text(), format!("{decoded}&"));
+        }
+        package.model.fragment_mut(1).unwrap().text = "<&>\n&lt;".into();
+        package.save(&path).unwrap();
+        assert_eq!(package.model.fragment(1).unwrap().text, "<&>\n&lt;");
+        let xml = String::from_utf8(package.original_document_xml.clone()).unwrap();
+        assert!(xml.contains("<w:instrText>IF 1 &lt; 2 &amp; 3</w:instrText>"));
+        let unknown = body("<w:p><w:r><w:t>&unknown;</w:t></w:r></w:p>");
+        assert!(parse_document_xml(unknown.as_bytes()).is_err());
     }
 }

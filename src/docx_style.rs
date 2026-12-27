@@ -4,7 +4,7 @@
 //! package. Saving keeps styles.xml, numbering.xml and unknown properties intact.
 use crate::docx::{LineRule, ParagraphAlignment, ParagraphLayout, RunFormat, RunStyle};
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::Reader;
+use quick_xml::{Reader, XmlVersion};
 use std::collections::{HashMap, HashSet};
 
 /// Longest `w:basedOn` chain followed; also breaks cyclic style definitions.
@@ -16,7 +16,12 @@ const UNSTYLED_PARAGRAPH_GAP: u32 = 150;
 pub(crate) fn attribute(event: &BytesStart<'_>, name: &[u8]) -> Option<String> {
     event.attributes().flatten().find_map(|attribute| {
         (attribute.key.as_ref() == name)
-            .then(|| attribute.unescape_value().ok().map(|v| v.into_owned()))
+            .then(|| {
+                attribute
+                    .normalized_value(XmlVersion::Implicit1_0)
+                    .ok()
+                    .map(|v| v.into_owned())
+            })
             .flatten()
     })
 }

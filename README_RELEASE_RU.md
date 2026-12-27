@@ -30,7 +30,7 @@ DOCX показывается и печатается с форматирова�
 
 ## Проверки
 
-fmt/check/test/clippy/release — PASS; 288 passed, 8 ignored.
+fmt/check/test/clippy/release — PASS; 290 passed, 8 ignored.
 Проверена одновременная запись четырьмя процессами. Открытие и экспорт в PDF проверены
 на реальном документе; полный ручной GUI-прогон и печать на бумаге — NOT VERIFIED.
 Подробности: STATUS_RU.md.
