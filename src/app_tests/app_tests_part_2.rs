@@ -223,7 +223,7 @@ fn native_sized_window_keeps_initial_editor_visible_focused_and_typable_after_id
     for frame in 1..=60 {
         let output = ctx.run(input(frame), |ctx| app.show(ctx));
         if frame == 60 {
-            assert_preview_word_ink_is_not_clipped(&output, "кот");
+            assert_preview_word_ink_is_not_clipped(&output, "кот кот");
             assert_eq!(
                 ctx.memory(|memory| memory.focused()),
                 Some(editor_id),
@@ -918,8 +918,8 @@ fn text_replace_all_is_one_undo_transaction() {
 #[test]
 fn docx_pdf_export_writes_a_valid_pdf() {
     let folder = tempfile::tempdir().unwrap();
-    let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("evidence/print-pdf/print-regression.docx");
+    let input = folder.path().join("print-regression.docx");
+    write_print_fixture(&input);
     let package = DocxPackage::open(&input).unwrap();
     let settings = print::PageSettings::default();
     let blocks = docx_print_blocks(&package.model, &package.images, settings);
@@ -1158,3 +1158,104 @@ fn row_copy_paste_uses_key_events() {
     assert_eq!(app.spreadsheet.as_ref().unwrap().sheets[0].cell_value(1, 1), "2");
 }
 
+
+/// Drives the real Windows print helper with every formatted-paragraph feature.
+#[cfg(windows)]
+#[test]
+fn formatted_docx_pdf_export_honours_alignment_lists_and_document_margins() {
+    let folder = tempfile::tempdir().unwrap();
+    let input = folder.path().join("letter.docx");
+    let words = "слово ".repeat(60);
+    let long = "Ж".repeat(400);
+    write_docx_xml_fixture(
+        &input,
+        &format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:ind w:firstLine="227"/><w:jc w:val="both"/></w:pPr><w:r><w:t xml:space="preserve">{words}</w:t></w:r><w:r><w:rPr><w:b/><w:u w:val="single"/><w:color w:val="FF0000"/></w:rPr><w:t>конец</w:t></w:r></w:p><w:p/><w:p><w:pPr><w:pageBreakBefore/><w:tabs><w:tab w:val="left" w:pos="4511"/></w:tabs><w:jc w:val="end"/></w:pPr><w:r><w:t>А</w:t><w:tab/><w:t>Б</w:t><w:br/><w:t>{long}</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:left="567" w:right="1134" w:top="567" w:bottom="777"/></w:sectPr></w:body></w:document>"#
+        ),
+    );
+    let package = DocxPackage::open(&input).unwrap();
+    let mut app = NotOfficeApp {
+        docx: Some(package),
+        ..Default::default()
+    };
+    app.sync_document_page();
+    let settings = app.print_settings;
+    assert!((settings.margins().left - 10.0).abs() < 0.1);
+    assert!((settings.margins().right - 20.0).abs() < 0.1);
+    let package = app.docx.as_ref().unwrap();
+    let blocks = docx_print_blocks(&package.model, &package.images, settings);
+    let manifest = print::spool_manifest(&blocks, settings).unwrap();
+    let output = folder.path().join("letter.pdf");
+    assert_eq!(
+        print::run_windows_print_helper(&manifest, Some(&output)).unwrap(),
+        print::PrintOutcome::Printed
+    );
+    assert!(std::fs::read(&output).unwrap().starts_with(b"%PDF-"));
+    app.ignore_document_page = true;
+    app.sync_document_page();
+    assert_eq!(app.print_settings.document, None);
+}
+
+#[test]
+fn far_pages_are_skipped_without_losing_focus_height_or_search_jumps() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("long.docx");
+    let mut body = "<w:p><w:r><w:t>Начало</w:t></w:r></w:p>".to_owned();
+    for index in 0..400 {
+        body += &format!("<w:p><w:r><w:t>Абзац {index}</w:t></w:r></w:p>");
+    }
+    body += "<w:p><w:r><w:t>Финиш</w:t></w:r></w:p>";
+    write_docx_xml_fixture(
+        &path,
+        &format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+        ),
+    );
+    let ctx = egui::Context::default();
+    let mut app = NotOfficeApp {
+        zoom: 1.0,
+        ..Default::default()
+    };
+    app.request_open_path(path);
+    fn painted(shape: &egui::Shape, text: &str) -> bool {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| painted(shape, text)),
+            egui::Shape::Text(shape) => shape.galley.job.text == text,
+            _ => false,
+        }
+    }
+    let frame = |app: &mut NotOfficeApp, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.show(ctx))
+    };
+    for _ in 0..10 {
+        let _ = frame(&mut app, vec![]);
+    }
+    let first_editor = docx_editor_id(app.docx_editor_generation, 0);
+    assert_eq!(ctx.memory(|memory| memory.focused()), Some(first_editor));
+
+    app.search_active = true;
+    app.search_query = "Финиш".into();
+    app.search_dirty = true;
+    app.search_scroll_requested = true;
+    let mut found = false;
+    for _ in 0..60 {
+        let output = frame(&mut app, vec![]);
+        found = output
+            .shapes
+            .iter()
+            .any(|shape| painted(&shape.shape, "Финиш"));
+    }
+    assert!(found, "search must scroll to the last page");
+    // The first page is far away now, yet its editor still receives text.
+    assert_eq!(ctx.memory(|memory| memory.focused()), Some(first_editor));
+    let _ = frame(&mut app, vec![egui::Event::Text("Ё".into())]);
+    assert!(loaded_docx_text(&app).contains('Ё'));
+}

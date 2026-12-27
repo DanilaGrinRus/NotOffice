@@ -254,7 +254,7 @@ fn pagination_starts_a_new_page_when_content_does_not_fit() {
     let model = document(vec![paragraph("One"), paragraph("Two"), paragraph("Three")]);
     let flow = document_flow(&model);
     assert_eq!(
-        paginate_blocks(&flow, &model, 100.0, 50.0, 1.0),
+        paginate_blocks(&flow, &model, 100.0, 30.0, 1.0),
         vec![0..1, 1..2, 2..3]
     );
 }
@@ -278,6 +278,7 @@ fn table_rows_are_separate_flow_blocks() {
             }],
             grid_widths: vec![1, 1],
         }],
+        ..Default::default()
     };
     assert_eq!(
         document_flow(&model),
@@ -317,14 +318,11 @@ fn docx_print_blocks_preserve_explicit_preview_page_breaks() {
     first.page_break_after = true;
     let model = document(vec![first, paragraph("Second")]);
 
-    assert_eq!(
-        docx_print_blocks(&model, &[], print::PageSettings::default()),
-        vec![
-            print::PrintBlock::Text("First".into()),
-            print::PrintBlock::PageBreak,
-            print::PrintBlock::Text("Second".into()),
-        ]
-    );
+    let blocks = docx_print_blocks(&model, &[], print::PageSettings::default());
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(printed_text(&blocks[0]).as_deref(), Some("First"));
+    assert_eq!(blocks[1], print::PrintBlock::PageBreak);
+    assert_eq!(printed_text(&blocks[2]).as_deref(), Some("Second"));
 }
 
 #[test]
@@ -340,6 +338,7 @@ fn docx_print_blocks_preserve_table_borders_contract_and_embedded_images() {
                 grid_widths: vec![1],
             },
         ],
+        ..Default::default()
     };
     let images = vec![liteoffice::docx::DocxImage {
         bytes: vec![137, 80, 78, 71],
@@ -351,10 +350,11 @@ fn docx_print_blocks_preserve_table_borders_contract_and_embedded_images() {
         ..Default::default()
     };
 
+    let blocks = docx_print_blocks(&model, &images, settings);
+    assert_eq!(printed_text(&blocks[0]).as_deref(), Some("before"));
     assert_eq!(
-        docx_print_blocks(&model, &images, settings),
-        vec![
-            print::PrintBlock::Text("before".into()),
+        blocks[1..],
+        [
             print::PrintBlock::TableRow(vec!["cell".into()]),
             print::PrintBlock::SizedImage {
                 bytes: vec![137, 80, 78, 71],
@@ -391,10 +391,7 @@ fn docx_page_plan_covers_long_multilingual_document_without_gaps_or_duplicates()
 
     let printed_text = docx_print_blocks(&model, &[], print::PageSettings::default())
         .into_iter()
-        .filter_map(|block| match block {
-            print::PrintBlock::Text(text) => Some(text),
-            _ => None,
-        })
+        .filter_map(|block| printed_text(&block))
         .collect::<Vec<_>>();
     assert_eq!(printed_text.len(), model.paragraphs.len());
     assert_eq!(printed_text[0], model.paragraphs[0].fragments[0].text);
@@ -936,6 +933,7 @@ fn native_fragment_delete_removes_selected_text_and_character_at_cursor() {
                     &mut ParagraphRenderOptions {
                         content_width: 600.0,
                         zoom: 1.0,
+                        fonts: &[],
                         query: "",
                         current_match: None,
                         scroll_to_match: false,
@@ -1009,3 +1007,151 @@ fn assert_preview_word_ink_is_not_clipped(output: &egui::FullOutput, word: &str)
     );
 }
 
+
+fn formatted_paragraph(xml: &str) -> DocumentModel {
+    liteoffice::docx::parse_document_xml(
+        format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{xml}</w:body></w:document>"#
+        )
+        .as_bytes(),
+    )
+    .unwrap()
+}
+
+/// Lay the first paragraph out 400 px wide and return its galley with the
+/// galley position relative to the content area.
+fn paragraph_galley(
+    ctx: &egui::Context,
+    model: &mut DocumentModel,
+    input: egui::RawInput,
+) -> (egui::Rect, Vec<(f32, f32, String)>) {
+    let mut selected = None;
+    let mut origin = egui::Pos2::ZERO;
+    let fonts = model.fonts.clone();
+    let output = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            origin = ui.cursor().min;
+            render_paragraph(
+                ui,
+                &mut model.paragraphs[0],
+                0,
+                &mut ParagraphRenderOptions {
+                    content_width: 400.0,
+                    zoom: 1.0,
+                    fonts: &fonts,
+                    query: "",
+                    current_match: None,
+                    scroll_to_match: false,
+                    selected_fragment_id: &mut selected,
+                    select_all_docx: &mut false,
+                    editor_generation: 0,
+                    focus_pending: &mut false,
+                    reveal_focused: false,
+                },
+            );
+        });
+    });
+    fn find(shape: &egui::Shape, text: &str) -> Option<egui::epaint::TextShape> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, text)),
+            egui::Shape::Text(shape) if shape.galley.job.text == text => Some(shape.clone()),
+            _ => None,
+        }
+    }
+    let text = model.paragraphs[0].text();
+    let shape = output
+        .shapes
+        .iter()
+        .find_map(|shape| find(&shape.shape, &text))
+        .expect("the paragraph must be painted as one text");
+    let offset = shape.pos - origin;
+    let rows = shape
+        .galley
+        .rows
+        .iter()
+        .map(|row| {
+            let text = row.text();
+            let last = row.glyphs[text.trim_end().chars().count() - 1];
+            // The painted mesh must follow the logical glyph positions.
+            let ink = row.visuals.mesh_bounds;
+            let left = row.glyphs[0].pos.x;
+            assert!(ink.left() >= left - 3.0 && ink.right() <= last.max_x() + 3.0);
+            (offset.x + left, offset.x + last.max_x(), text)
+        })
+        .collect();
+    (shape.galley.rect.translate(offset), rows)
+}
+
+#[test]
+fn paragraph_runs_flow_together_with_indents_and_alignment() {
+    let words = "слово ".repeat(40);
+    let xml = |properties: &str| {
+        format!(
+            r#"<w:p><w:pPr>{properties}</w:pPr><w:r><w:t xml:space="preserve">{words}</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>кон</w:t></w:r><w:r><w:t>ец</w:t></w:r></w:p>"#
+        )
+    };
+    let rows = |properties: &str| {
+        let ctx = egui::Context::default();
+        paragraph_galley(&ctx, &mut formatted_paragraph(&xml(properties)), Default::default()).1
+    };
+    // 300 twips are 20 px at 100%.
+    let left = rows(r#"<w:ind w:firstLine="300"/>"#);
+    assert!(left.len() > 3);
+    assert!((left[0].0 - 20.0).abs() < 1.0 && left[1].0.abs() < 1.0);
+    assert!(left.last().unwrap().2.ends_with("конец"), "{left:?}");
+
+    let justified = rows(r#"<w:ind w:firstLine="300"/><w:jc w:val="both"/>"#);
+    assert!((justified[0].0 - 20.0).abs() < 1.0);
+    for row in &justified[..justified.len() - 1] {
+        assert!((row.1 - 400.0).abs() < 2.0, "{row:?}");
+    }
+    assert!(justified.last().unwrap().1 < 390.0);
+
+    for row in rows(r#"<w:jc w:val="end"/>"#) {
+        assert!((row.1 - 400.0).abs() < 2.0, "{row:?}");
+    }
+    for row in rows(r#"<w:jc w:val="center"/>"#) {
+        assert!((row.0 + row.1 - 400.0).abs() < 3.0, "{row:?}");
+    }
+    let hanging = rows(r#"<w:ind w:left="600" w:hanging="300"/>"#);
+    assert!((hanging[0].0 - 20.0).abs() < 1.0 && (hanging[1].0 - 40.0).abs() < 1.0);
+}
+
+#[test]
+fn centered_paragraph_takes_only_its_own_lines() {
+    let ctx = egui::Context::default();
+    let mut model = formatted_paragraph(
+        r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>ЖАЛОБА</w:t></w:r></w:p>"#,
+    );
+    let (rect, _) = paragraph_galley(&ctx, &mut model, Default::default());
+    assert!(rect.top().abs() < 1.0 && rect.height() < 30.0, "{rect:?}");
+}
+
+#[test]
+fn typing_into_a_formatted_paragraph_edits_the_run_under_the_caret() {
+    let ctx = egui::Context::default();
+    let mut model = formatted_paragraph(
+        r#"<w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:t xml:space="preserve">Один </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>два</w:t></w:r><w:r><w:t xml:space="preserve"> три</w:t></w:r></w:p>"#,
+    );
+    let id = docx_editor_id(0, 0);
+    ctx.memory_mut(|memory| memory.request_focus(id));
+    let _ = paragraph_galley(&ctx, &mut model, Default::default());
+    let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(8),
+        )));
+    egui::TextEdit::store_state(&ctx, id, state);
+    let typing = egui::RawInput {
+        events: vec![egui::Event::Text("ёX".into())],
+        ..Default::default()
+    };
+    let _ = paragraph_galley(&ctx, &mut model, typing);
+    let texts: Vec<_> = model.paragraphs[0]
+        .fragments
+        .iter()
+        .map(|fragment| fragment.text.as_str())
+        .collect();
+    assert_eq!(texts, ["Один ", "дваёX", " три"]);
+}

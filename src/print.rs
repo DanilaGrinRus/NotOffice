@@ -1,5 +1,6 @@
 //! Windows printing of ordered paragraphs and recovered raster images.
 //! Printed positions approximate the NotOffice preview, NOT the source Word layout.
+use crate::docx::{DocumentPage, LineRule, ParagraphAlignment};
 #[cfg(windows)]
 use std::io::Write;
 
@@ -9,6 +10,43 @@ pub struct PageSettings {
     pub margin_mm: f32,
     pub image_scale: ImageScale,
     pub print_page_numbers: bool,
+    /// Orientation and margins of the open document; not a saved preference.
+    pub document: Option<DocumentBox>,
+}
+
+/// Page box taken from a DOCX. Paper stays A4, as everywhere in NotOffice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DocumentBox {
+    pub landscape: bool,
+    pub margins: Margins,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Margins {
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+}
+
+impl DocumentBox {
+    /// Printers cannot reach the paper edge, and text must keep some width.
+    const RANGE: std::ops::RangeInclusive<f32> = 5.0..=80.0;
+
+    pub fn new(page: DocumentPage) -> Self {
+        let mm = |twips: u32| {
+            (twips as f32 / 20.0 * 25.4 / 72.0).clamp(*Self::RANGE.start(), *Self::RANGE.end())
+        };
+        Self {
+            landscape: page.landscape,
+            margins: Margins {
+                left: mm(page.left),
+                right: mm(page.right),
+                top: mm(page.top),
+                bottom: mm(page.bottom),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +73,7 @@ impl Default for PageSettings {
             margin_mm: 16.5,
             image_scale: ImageScale::CustomPercent,
             print_page_numbers: true,
+            document: None,
         }
     }
 }
@@ -50,27 +89,80 @@ impl PageSettings {
             },
             image_scale: self.image_scale,
             print_page_numbers: self.print_page_numbers,
+            document: self.document,
         }
     }
+
+    pub fn is_landscape(self) -> bool {
+        self.document
+            .map_or(self.landscape, |document| document.landscape)
+    }
+
+    pub fn margins(self) -> Margins {
+        let margin = self.sanitized().margin_mm;
+        self.document.map_or(
+            Margins {
+                left: margin,
+                right: margin,
+                top: margin,
+                bottom: margin,
+            },
+            |document| document.margins,
+        )
+    }
+
     pub fn page_size_mm(self) -> (f32, f32) {
-        if self.landscape {
+        if self.is_landscape() {
             (297.0, 210.0)
         } else {
             (210.0, 297.0)
         }
     }
     pub fn printable_width_mm(self) -> f32 {
-        self.page_size_mm().0 - 2.0 * self.sanitized().margin_mm
+        self.page_size_mm().0 - self.margins().left - self.margins().right
     }
 
     pub fn printable_height_mm(self) -> f32 {
-        self.page_size_mm().1 - 2.0 * self.sanitized().margin_mm
+        self.page_size_mm().1 - self.margins().top - self.margins().bottom
     }
+}
+
+/// All lengths are in points.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RichParagraph {
+    pub runs: Vec<RichRun>,
+    pub alignment: ParagraphAlignment,
+    pub left: f32,
+    pub right: f32,
+    pub first_line: f32,
+    pub before: f32,
+    pub after: f32,
+    /// See [`LineRule`]; zero means natural spacing.
+    pub line: u32,
+    pub line_rule: LineRule,
+    pub label: Option<String>,
+    pub tabs: Vec<f32>,
+    pub mark_font: Option<String>,
+    pub mark_size: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RichRun {
+    pub text: String,
+    pub font: Option<String>,
+    pub size: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub color: Option<[u8; 3]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PrintBlock {
     Text(String),
+    /// A DOCX paragraph with its formatting; the printer wraps the lines.
+    Rich(RichParagraph),
     /// A DOCX table row. The Windows renderer draws a border around each cell.
     TableRow(Vec<String>),
     Image {
@@ -197,6 +289,18 @@ fn validate_blocks(blocks: &[PrintBlock]) -> Result<(), String> {
                 }
                 previous_was_break = false;
             }
+            PrintBlock::Rich(paragraph) => {
+                if paragraph
+                    .runs
+                    .iter()
+                    .map(|run| run.text.len())
+                    .sum::<usize>()
+                    > 4_000_000
+                {
+                    return Err("Text block too large".into());
+                }
+                previous_was_break = false;
+            }
             PrintBlock::TableRow(cells) => {
                 if cells.is_empty()
                     || cells.len() > 128
@@ -257,9 +361,16 @@ pub fn spool_manifest(blocks: &[PrintBlock], settings: PageSettings) -> Result<S
     let settings = settings.sanitized();
     // S record contains only trusted numeric page configuration; content stays base64-encoded.
     let mut lines = Vec::with_capacity(blocks.len() + 1);
+    let margins = settings.margins();
+    let document = settings.document.map_or_else(String::new, |_| {
+        format!(
+            "|{:.2}|{:.2}|{:.2}|{:.2}",
+            margins.left, margins.right, margins.top, margins.bottom
+        )
+    });
     lines.push(format!(
-        "S|{}|{:.2}|{}|{}",
-        if settings.landscape { "L" } else { "P" },
+        "S|{}|{:.2}|{}|{}{document}",
+        if settings.is_landscape() { "L" } else { "P" },
         settings.margin_mm,
         settings.image_scale.token(),
         if settings.print_page_numbers { 1 } else { 0 }
@@ -268,6 +379,10 @@ pub fn spool_manifest(blocks: &[PrintBlock], settings: PageSettings) -> Result<S
         match block {
             PrintBlock::Text(text) => {
                 lines.push(format!("T|{}", base64(text.as_bytes())));
+            }
+            PrintBlock::Rich(paragraph) => {
+                let json = serde_json::to_vec(paragraph).map_err(|error| error.to_string())?;
+                lines.push(format!("F|{}", base64(&json)));
             }
             PrintBlock::TableRow(cells) => {
                 let encoded = cells
@@ -301,7 +416,7 @@ fn parse_manifest(manifest: &str) -> Result<(PageSettings, Vec<PrintBlock>), Str
     let mut lines = manifest.lines();
     let header = lines.next().ok_or("Missing print settings record")?;
     let fields = header.split('|').collect::<Vec<_>>();
-    if fields.len() != 5 || fields[0] != "S" {
+    if !matches!(fields.len(), 5 | 9) || fields[0] != "S" {
         return Err("Invalid print settings record".into());
     }
     let landscape = match fields[1] {
@@ -324,6 +439,21 @@ fn parse_manifest(manifest: &str) -> Result<(PageSettings, Vec<PrintBlock>), Str
         "1" => true,
         _ => return Err("Invalid page number setting".into()),
     };
+    let document = match fields[5..] {
+        [left, right, top, bottom] => {
+            let mm = |value: &str| value.parse().map_err(|_| "Invalid document margin");
+            Some(DocumentBox {
+                landscape,
+                margins: Margins {
+                    left: mm(left)?,
+                    right: mm(right)?,
+                    top: mm(top)?,
+                    bottom: mm(bottom)?,
+                },
+            })
+        }
+        _ => None,
+    };
     let mut blocks = Vec::new();
     for line in lines {
         if line == "P" {
@@ -336,6 +466,11 @@ fn parse_manifest(manifest: &str) -> Result<(PageSettings, Vec<PrintBlock>), Str
                 let bytes = base64_decode(encoded)?;
                 let text = String::from_utf8(bytes).map_err(|_| "Text is not UTF-8")?;
                 blocks.push(PrintBlock::Text(text));
+            }
+            ["F", encoded] => {
+                let paragraph = serde_json::from_slice(&base64_decode(encoded)?)
+                    .map_err(|_| "Invalid formatted paragraph")?;
+                blocks.push(PrintBlock::Rich(paragraph));
             }
             ["R", count, encoded @ ..] => {
                 let count: usize = count.parse().map_err(|_| "Invalid table cell count")?;
@@ -376,6 +511,7 @@ fn parse_manifest(manifest: &str) -> Result<(PageSettings, Vec<PrintBlock>), Str
             margin_mm,
             image_scale,
             print_page_numbers,
+            document,
         },
         blocks,
     ))
@@ -579,6 +715,7 @@ mod tests {
             margin_mm: 9.5,
             image_scale: ImageScale::FitToWidth,
             print_page_numbers: true,
+            document: None,
         };
         let blocks = vec![
             PrintBlock::Text("Первая страница".into()),

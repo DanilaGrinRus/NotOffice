@@ -8,7 +8,9 @@ use crate::docx::{
     create_temporary_peer, paths_refer_to_same_file, replace_destination, source_fingerprint,
     DocxError, DocxPackage,
 };
-use crate::docx::{DocumentBlock, DocumentModel, DocxImage, Paragraph, ParagraphAlignment};
+use crate::docx::{
+    DocumentBlock, DocumentModel, DocxImage, LineRule, Paragraph, ParagraphAlignment, TextFragment,
+};
 use crate::workbook_edit::{CellFormat, CellKey, WorkbookEditor};
 use crate::xlsx::SpreadsheetModel;
 use std::collections::BTreeMap;
@@ -274,6 +276,7 @@ fn build_clean_parts(model: &DocumentModel, images: &[DocxImage]) -> Result<Clea
                     body.push_str(&paragraph_xml(
                         *index,
                         paragraph,
+                        &model.fonts,
                         &by_paragraph,
                         &clean_images,
                         &mut placed,
@@ -304,6 +307,7 @@ fn build_clean_parts(model: &DocumentModel, images: &[DocxImage]) -> Result<Clea
                                     body.push_str(&paragraph_xml(
                                         *index,
                                         paragraph,
+                                        &model.fonts,
                                         &by_paragraph,
                                         &clean_images,
                                         &mut placed,
@@ -409,31 +413,117 @@ struct CleanImage {
     paragraph_index: usize,
 }
 
+/// The clean package has no styles.xml, so the visible formatting is written out.
+fn paragraph_properties(paragraph: &Paragraph) -> String {
+    let layout = &paragraph.layout;
+    let mut xml = String::from("<w:pPr>");
+    if layout.page_break_before {
+        xml.push_str("<w:pageBreakBefore/>");
+    }
+    let mut spacing = format!(
+        "<w:spacing w:before=\"{}\" w:after=\"{}\"",
+        layout.before, layout.after
+    );
+    if layout.line > 0 {
+        let rule = match layout.line_rule {
+            LineRule::Auto => "auto",
+            LineRule::AtLeast => "atLeast",
+            LineRule::Exact => "exact",
+        };
+        spacing.push_str(&format!(
+            " w:line=\"{}\" w:lineRule=\"{rule}\"",
+            layout.line
+        ));
+    }
+    xml.push_str(&spacing);
+    xml.push_str("/>");
+    let first_line = if layout.first_line < 0 {
+        format!("w:hanging=\"{}\"", -layout.first_line)
+    } else {
+        format!("w:firstLine=\"{}\"", layout.first_line)
+    };
+    xml.push_str(&format!(
+        "<w:ind w:left=\"{}\" w:right=\"{}\" {first_line}/>",
+        layout.left, layout.right
+    ));
+    let alignment = match paragraph.alignment {
+        ParagraphAlignment::Left => "left",
+        ParagraphAlignment::Center => "center",
+        ParagraphAlignment::Right => "right",
+        ParagraphAlignment::Justify => "both",
+    };
+    xml.push_str(&format!("<w:jc w:val=\"{alignment}\"/></w:pPr>"));
+    xml
+}
+
+fn run_properties(fragment: &TextFragment, fonts: &[String]) -> Result<String, DocxError> {
+    let mut xml = String::from("<w:rPr>");
+    let font = fragment
+        .style
+        .font
+        .and_then(|index| fonts.get(usize::from(index)));
+    if let Some(font) = font {
+        let font = xml_escape(font)?;
+        xml.push_str(&format!(
+            "<w:rFonts w:ascii=\"{font}\" w:hAnsi=\"{font}\" w:cs=\"{font}\"/>"
+        ));
+    }
+    let format = fragment.visible_format();
+    for (enabled, element) in [
+        (format.bold, "<w:b/>"),
+        (format.italic, "<w:i/>"),
+        (format.strike, "<w:strike/>"),
+    ] {
+        if enabled {
+            xml.push_str(element);
+        }
+    }
+    if let Some([r, g, b]) = fragment.style.color {
+        xml.push_str(&format!("<w:color w:val=\"{r:02X}{g:02X}{b:02X}\"/>"));
+    }
+    if let Some(size) = fragment.size_half_points() {
+        xml.push_str(&format!(
+            "<w:sz w:val=\"{size}\"/><w:szCs w:val=\"{size}\"/>"
+        ));
+    }
+    if format.underline {
+        xml.push_str("<w:u w:val=\"single\"/>");
+    }
+    xml.push_str("</w:rPr>");
+    Ok(xml)
+}
+
 fn paragraph_xml(
     paragraph_index: usize,
     paragraph: &Paragraph,
+    fonts: &[String],
     by_paragraph: &BTreeMap<usize, Vec<usize>>,
     images: &[CleanImage],
     placed: &mut [bool],
 ) -> Result<String, DocxError> {
     let mut xml = String::from("<w:p>");
-    if paragraph.alignment == ParagraphAlignment::Center {
-        xml.push_str("<w:pPr><w:jc w:val=\"center\"/></w:pPr>");
-    }
+    xml.push_str(&paragraph_properties(paragraph));
     for fragment in &paragraph.fragments {
-        let text = xml_escape(&fragment.text)?;
-        if text.is_empty() && fragment.font_size_half_points.is_none() {
+        if fragment.text.is_empty() && fragment.font_size_half_points.is_none() {
             continue;
         }
         xml.push_str("<w:r>");
-        if let Some(size) = fragment.font_size_half_points {
-            xml.push_str(&format!(
-                "<w:rPr><w:sz w:val=\"{size}\"/><w:szCs w:val=\"{size}\"/></w:rPr>"
-            ));
+        xml.push_str(&run_properties(fragment, fonts)?);
+        // Breaks and tabs are elements; raw characters would become spaces.
+        let mut rest = fragment.text.as_str();
+        loop {
+            let end = rest.find(['\n', '\t']).unwrap_or(rest.len());
+            xml.push_str("<w:t xml:space=\"preserve\">");
+            xml.push_str(&xml_escape(&rest[..end])?);
+            xml.push_str("</w:t>");
+            match rest.as_bytes().get(end) {
+                Some(b'\t') => xml.push_str("<w:tab/>"),
+                Some(_) => xml.push_str("<w:br/>"),
+                None => break,
+            }
+            rest = &rest[end + 1..];
         }
-        xml.push_str("<w:t xml:space=\"preserve\">");
-        xml.push_str(&text);
-        xml.push_str("</w:t></w:r>");
+        xml.push_str("</w:r>");
     }
     if paragraph.page_break_after {
         xml.push_str("<w:r><w:br w:type=\"page\"/></w:r>");
@@ -599,6 +689,7 @@ mod tests {
                         run_id: 0,
                         font_size_half_points: Some(24),
                         format: Default::default(),
+                        style: Default::default(),
                     }],
                     ..Default::default()
                 },
@@ -609,6 +700,7 @@ mod tests {
                         run_id: 1,
                         font_size_half_points: None,
                         format: Default::default(),
+                        style: Default::default(),
                     }],
                     ..Default::default()
                 },
@@ -619,6 +711,7 @@ mod tests {
                 }],
                 grid_widths: vec![2000, 3000],
             }],
+            ..Default::default()
         };
         let (parts, report) = build_clean_parts(&model, &[]).unwrap();
         assert_eq!(report.tables, 1);
@@ -706,10 +799,12 @@ mod tests {
                     run_id: 0,
                     font_size_half_points: None,
                     format: Default::default(),
+                    style: Default::default(),
                 }],
                 ..Default::default()
             }],
             blocks: vec![DocumentBlock::Paragraph(0)],
+            ..Default::default()
         };
         let images = vec![DocxImage {
             bytes: b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec(),

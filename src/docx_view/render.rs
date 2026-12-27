@@ -1,10 +1,18 @@
+use super::fonts::{document_face, family};
 use super::layout::{
-    estimated_table_row_height, fragment_point_size, fragment_render_height, table_column_widths,
+    estimated_table_row_height, fragment_point_size, paragraph_spacing, point_size,
+    spaced_line_height, table_column_widths, twips_to_pixels, FlowBlock, ParagraphBox,
+    PIXELS_PER_POINT,
 };
-use crate::{tr, FRAGMENT_MIN_WIDTH, PARAGRAPH_GAP};
+use crate::tr;
 use eframe::egui;
-use liteoffice::docx::{DocumentModel, Paragraph, ParagraphAlignment, TableRow};
+use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
+use liteoffice::docx::{
+    DocumentModel, Paragraph, ParagraphAlignment, ParagraphLayout, RunFormat, TableRow,
+};
 use liteoffice::search::{self, Hit as SearchHit, Target as SearchTarget};
+use std::ops::Range;
+use std::sync::Arc;
 
 pub(crate) fn render_docx_image(
     ui: &mut egui::Ui,
@@ -12,7 +20,7 @@ pub(crate) fn render_docx_image(
     size_pt: [f32; 2],
     zoom: f32,
 ) -> egui::Response {
-    let size = egui::vec2(size_pt[0], size_pt[1]) * zoom;
+    let size = egui::vec2(size_pt[0], size_pt[1]) * PIXELS_PER_POINT * zoom;
     if let Some(texture) = texture {
         ui.image((texture.id(), size))
     } else {
@@ -29,6 +37,8 @@ pub(crate) fn render_docx_image(
 pub(crate) struct ParagraphRenderOptions<'a> {
     pub(crate) content_width: f32,
     pub(crate) zoom: f32,
+    /// Font names of the document model.
+    pub(crate) fonts: &'a [String],
     pub(crate) query: &'a str,
     pub(crate) current_match: Option<SearchHit>,
     pub(crate) scroll_to_match: bool,
@@ -43,187 +53,486 @@ pub(crate) fn docx_editor_id(generation: u64, fragment_id: usize) -> egui::Id {
     egui::Id::new(("liteoffice-docx-text", generation, fragment_id))
 }
 
+fn color(rgb: Option<[u8; 3]>) -> egui::Color32 {
+    rgb.map_or(egui::Color32::BLACK, |[r, g, b]| {
+        egui::Color32::from_rgb(r, g, b)
+    })
+}
+
+fn text_format(
+    ctx: &egui::Context,
+    options: &ParagraphRenderOptions<'_>,
+    layout: &ParagraphLayout,
+    font: Option<u16>,
+    points: f32,
+    format: RunFormat,
+    rgb: Option<[u8; 3]>,
+) -> TextFormat {
+    let (family, italics) = family(ctx, document_face(options.fonts, font), format);
+    let font_id = egui::FontId::new(points * PIXELS_PER_POINT * options.zoom, family);
+    let natural = ctx.fonts(|fonts| fonts.row_height(&font_id));
+    let color = color(rgb);
+    let line = |enabled| {
+        if enabled {
+            egui::Stroke::new(options.zoom.max(1.0), color)
+        } else {
+            egui::Stroke::NONE
+        }
+    };
+    TextFormat {
+        font_id,
+        color,
+        italics,
+        underline: line(format.underline),
+        strikethrough: line(format.strike),
+        line_height: Some(spaced_line_height(natural, layout, options.zoom)),
+        ..Default::default()
+    }
+}
+
+/// Move glyphs horizontally, together with everything already tessellated for
+/// them: egui positions the caret from glyphs but paints from the mesh.
+fn shift_row(row: &mut egui::epaint::text::Row, shifts: &[f32]) {
+    debug_assert_eq!(row.glyphs.len(), shifts.len());
+    let (Some(first), Some(last)) = (shifts.first().copied(), shifts.last().copied()) else {
+        return;
+    };
+    let starts: Vec<f32> = row.glyphs.iter().map(|glyph| glyph.pos.x).collect();
+    let glyph_vertices = row.visuals.glyph_vertex_range.clone();
+    // Underlines and highlights are not tied to a glyph: follow the glyph they
+    // start on.
+    for (index, vertex) in row.visuals.mesh.vertices.iter_mut().enumerate() {
+        if !glyph_vertices.contains(&index) {
+            let glyph = starts.partition_point(|start| *start <= vertex.pos.x + 0.01);
+            vertex.pos.x += shifts[glyph.saturating_sub(1)];
+        }
+    }
+    let mut vertex = glyph_vertices.start;
+    for (glyph, shift) in row.glyphs.iter_mut().zip(shifts) {
+        glyph.pos.x += shift;
+        if !glyph.uv_rect.is_nothing() {
+            let end = (vertex + 4).min(glyph_vertices.end);
+            for vertex in &mut row.visuals.mesh.vertices[vertex..end] {
+                vertex.pos.x += shift;
+            }
+            vertex = end;
+        }
+    }
+    row.rect.min.x += first;
+    row.rect.max.x += last;
+    row.visuals.mesh_bounds = row.visuals.mesh.calc_bounds();
+}
+
+/// Apply alignment, hanging indents and tab stops, which egui cannot combine
+/// with an indented first line.
+fn align_rows(
+    galley: Arc<egui::Galley>,
+    geometry: &ParagraphBox,
+    alignment: ParagraphAlignment,
+    first_line: f32,
+    tabs: &[f32],
+    pixels_per_point: f32,
+) -> Arc<egui::Galley> {
+    let has_tabs = galley.job.text.contains('\t');
+    if alignment == ParagraphAlignment::Left && geometry.hanging == 0.0 && !has_tabs {
+        return galley;
+    }
+    let round = |x: f32| (x * pixels_per_point).round() / pixels_per_point;
+    let mut galley = Arc::unwrap_or_clone(galley);
+    let row_count = galley.rows.len();
+    for (index, row) in galley.rows.iter_mut().enumerate() {
+        let hanging = if index == 0 { 0.0 } else { geometry.hanging };
+        let is_last = index + 1 == row_count || row.ends_with_newline;
+        // Spaces at the wrap point do not take part in alignment.
+        let visible = row.glyphs.len()
+            - row
+                .glyphs
+                .iter()
+                .rev()
+                .take_while(|glyph| glyph.chr == ' ')
+                .count();
+        let Some(last_glyph) = visible.checked_sub(1).map(|last| row.glyphs[last]) else {
+            let empty = geometry.wrap_width() - if index == 0 { first_line } else { 0.0 };
+            let shift = match alignment {
+                ParagraphAlignment::Center => empty / 2.0,
+                ParagraphAlignment::Right => empty,
+                _ => 0.0,
+            } + hanging;
+            if row.glyphs.is_empty() {
+                row.rect = row.rect.translate(egui::vec2(round(shift), 0.0));
+            } else {
+                let shifts = vec![round(shift); row.glyphs.len()];
+                shift_row(row, &shifts);
+            }
+            continue;
+        };
+        let row_end = last_glyph.pos.x + last_glyph.size.x;
+        let free = (geometry.wrap_width() - row_end).max(0.0);
+        let mut shifts = Vec::with_capacity(row.glyphs.len());
+        let mut shift = hanging;
+        let mut space_width = 0.0;
+        match alignment {
+            ParagraphAlignment::Center => shift += free / 2.0,
+            ParagraphAlignment::Right => shift += free,
+            ParagraphAlignment::Justify if !is_last => {
+                let spaces = row.glyphs[..visible]
+                    .iter()
+                    .skip_while(|glyph| glyph.chr == ' ')
+                    .filter(|glyph| glyph.chr == ' ')
+                    .count();
+                if spaces > 0 {
+                    space_width = free / spaces as f32;
+                }
+            }
+            _ => {}
+        }
+        let mut tab_space = free;
+        let mut leading = true;
+        for (glyph_index, glyph) in row.glyphs.iter().enumerate() {
+            shifts.push(round(shift));
+            leading &= glyph.chr == ' ';
+            if glyph.chr == ' ' && !leading && glyph_index < visible {
+                shift += space_width;
+            } else if glyph.chr == '\t'
+                && matches!(
+                    alignment,
+                    ParagraphAlignment::Left | ParagraphAlignment::Justify
+                )
+                && space_width == 0.0
+            {
+                let start = geometry.left + glyph.pos.x + shift;
+                let stop = tabs
+                    .iter()
+                    .copied()
+                    .find(|stop| *stop > start + 1.0)
+                    .unwrap_or_else(|| {
+                        // The last entry is the default distance.
+                        let step = tabs.last().copied().unwrap_or(48.0).max(1.0);
+                        ((start + 1.0) / step).ceil() * step
+                    });
+                let extra = stop - start - glyph.size.x;
+                // A stop that would push text off the page is ignored.
+                if extra <= tab_space {
+                    shift += extra;
+                    tab_space -= extra;
+                }
+            }
+        }
+        shift_row(row, &shifts);
+    }
+    galley.rect = galley
+        .rows
+        .iter()
+        .fold(egui::Rect::NOTHING, |rect, row| rect.union(row.rect));
+    galley.rect.min.x = 0.0;
+    galley.rect.max.x = galley.rect.max.x.max(geometry.width);
+    galley.mesh_bounds = galley.rows.iter().fold(egui::Rect::NOTHING, |rect, row| {
+        rect.union(row.visuals.mesh_bounds)
+    });
+    Arc::new(galley)
+}
+
+/// Whether this block contains the editor with the given widget id.
+pub(crate) fn block_has_editor(
+    block: &FlowBlock,
+    model: &DocumentModel,
+    generation: u64,
+    id: egui::Id,
+) -> bool {
+    let matches = |index: &usize| {
+        model.paragraphs[*index]
+            .fragments
+            .first()
+            .is_some_and(|fragment| docx_editor_id(generation, fragment.id) == id)
+    };
+    match block {
+        FlowBlock::Paragraph(index) => matches(index),
+        FlowBlock::TableRow { row, .. } => row.cells.iter().flatten().any(matches),
+        FlowBlock::Image { .. } => false,
+    }
+}
+
 pub(crate) fn render_paragraph(
     ui: &mut egui::Ui,
     paragraph: &mut Paragraph,
     paragraph_index: usize,
     options: &mut ParagraphRenderOptions<'_>,
 ) {
-    let text = if options.query.trim().is_empty() {
-        String::new()
-    } else {
-        paragraph
-            .fragments
-            .iter()
-            .map(|fragment| fragment.text.as_str())
-            .collect::<String>()
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        ui.spacing_mut().interact_size.y = 0.0;
+        render_paragraph_contents(ui, paragraph, paragraph_index, options);
+    });
+}
+
+fn render_paragraph_contents(
+    ui: &mut egui::Ui,
+    paragraph: &mut Paragraph,
+    paragraph_index: usize,
+    options: &mut ParagraphRenderOptions<'_>,
+) {
+    let geometry = ParagraphBox::new(&paragraph.layout, options.content_width, options.zoom);
+    let mark = paragraph.layout.mark;
+    let mark_format = text_format(
+        ui.ctx(),
+        options,
+        &paragraph.layout,
+        mark.font,
+        point_size(
+            paragraph
+                .fragments
+                .first()
+                .map_or(mark.size, |fragment| fragment.size_half_points()),
+        ),
+        mark.format,
+        mark.color,
+    );
+    let mark_height = mark_format.line_height.unwrap_or(0.0);
+    let label = paragraph.layout.label.as_ref().map(|label| {
+        let mut job = LayoutJob::default();
+        job.append(label, 0.0, mark_format);
+        ui.fonts(|fonts| fonts.layout_job(job))
+    });
+    // The label sits in the hanging space; a longer one pushes the text away.
+    let label_offset =
+        twips_to_pixels(paragraph.layout.first_line as f32, options.zoom).max(-geometry.left);
+    let first_line = match &label {
+        Some(label) => {
+            let gap = 4.0 * options.zoom;
+            (label_offset + label.size().x + gap).max(0.0)
+        }
+        None => geometry.first_line,
     };
-    let matches = search::ranges(&text, options.query, search::MAX_HITS);
-    let render_fragments = |ui: &mut egui::Ui| {
+    let origin = ui.cursor().min;
+    if let Some(label) = label {
+        let position = origin + egui::vec2(geometry.left + label_offset, 0.0);
+        ui.painter().galley(position, label, egui::Color32::BLACK);
+    }
+    if paragraph.fragments.is_empty() {
+        ui.allocate_space(egui::vec2(options.content_width, mark_height));
+        return;
+    }
+
+    let original = paragraph.text();
+    let matches = search::ranges(&original, options.query, search::MAX_HITS);
+    let active = options
+        .current_match
+        .as_ref()
+        .filter(|hit| hit.target == SearchTarget::DocxParagraph(paragraph_index))
+        .map(|hit| hit.bytes.clone());
+    let id = docx_editor_id(options.editor_generation, paragraph.fragments[0].id);
+    let focus_now = *options.focus_pending && ui.is_enabled() && ui.input(|input| input.focused);
+    if focus_now {
+        // Focus before processing Text events, not after drawing.
+        ui.memory_mut(|memory| memory.request_focus(id));
+        *options.focus_pending = false;
+    }
+
+    let tabs: Vec<f32> = paragraph
+        .layout
+        .tabs
+        .iter()
+        .map(|stop| twips_to_pixels(*stop as f32, options.zoom))
+        .chain([twips_to_pixels(720.0, options.zoom)])
+        .collect();
+    let render: &ParagraphRenderOptions<'_> = options;
+    let source: &Paragraph = paragraph;
+    let mut layouter = |ui: &egui::Ui, text: &str, _wrap_width: f32| {
+        // While typing, egui lays out the new text before the model has it.
+        let edited = (text != original).then(|| {
+            let mut edited = source.clone();
+            edited.set_text(text);
+            edited
+        });
+        let shown = edited.as_ref().filter(|edited| edited.text() == text);
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = geometry.wrap_width();
         let mut offset = 0;
-        for fragment in paragraph.fragments.iter_mut() {
-            let range = offset..offset + fragment.text.len();
-            offset = range.end;
-            let font = egui::FontId::proportional(
-                fragment_point_size(fragment) * (96.0 / 72.0) * options.zoom,
-            );
-            // Actual glyph advances/ink plus TextEdit's side margins and a
-            // rounding/caret allowance, not the pagination width estimate.
-            let width = ui.fonts(|fonts| {
-                let measured = fragment
-                    .text
-                    .split('\n')
-                    .map(|line| {
-                        let galley = fonts.layout_job(egui::text::LayoutJob::simple_singleline(
-                            line.to_owned(),
-                            font.clone(),
-                            egui::Color32::BLACK,
-                        ));
-                        galley.size().x.max(galley.mesh_bounds.max.x)
-                    })
-                    .fold(0.0_f32, f32::max)
-                    + 18.0;
-                let measured = measured.max(FRAGMENT_MIN_WIDTH).min(options.content_width);
-                // Quantize the inline editor width so typing does not shift the
-                // entire wrapped line on every glyph. The extra caret margin
-                // also prevents the field from horizontally scrolling its text.
-                ((measured / 16.0).ceil() * 16.0).min(options.content_width)
-            });
-            let line_count = fragment.text.split('\n').count().max(1);
-            let id = docx_editor_id(options.editor_generation, fragment.id);
-            let focus_now =
-                *options.focus_pending && ui.is_enabled() && ui.input(|input| input.focused);
-            if focus_now {
-                // Focus before processing Text events, not after drawing.
-                ui.memory_mut(|memory| memory.request_focus(id));
-                *options.focus_pending = false;
-            }
-            let matched = matches.iter().any(|hit| search::overlaps(&range, hit));
-            let active = options.current_match.as_ref().is_some_and(|hit| {
-                hit.target == SearchTarget::DocxParagraph(paragraph_index)
-                    && search::overlaps(&range, &hit.bytes)
-            });
-            let text_output = egui::Frame::none()
-                .fill(if *options.select_all_docx {
-                    egui::Color32::from_rgb(255, 226, 170)
-                } else if active {
-                    egui::Color32::from_rgb(255, 214, 120)
-                } else if matched {
-                    egui::Color32::from_rgb(255, 244, 185)
-                } else {
-                    egui::Color32::TRANSPARENT
-                })
-                .show(ui, |ui| {
-                    ui.visuals_mut().selection.bg_fill = crate::ui_theme::selection();
-                    let run_format = fragment.format;
-                    let mut layouter = |ui: &egui::Ui, text: &str, _wrap_width: f32| {
-                        let family = if run_format.bold {
-                            crate::ui_theme::semibold_family()
-                        } else {
-                            font.family.clone()
-                        };
-                        let text_format = egui::TextFormat {
-                            font_id: egui::FontId::new(font.size, family),
-                            color: egui::Color32::BLACK,
-                            italics: run_format.italic,
-                            underline: if run_format.underline {
-                                egui::Stroke::new(1.0_f32, egui::Color32::BLACK)
-                            } else {
-                                egui::Stroke::NONE
-                            },
-                            strikethrough: if run_format.strike {
-                                egui::Stroke::new(1.0_f32, egui::Color32::BLACK)
-                            } else {
-                                egui::Stroke::NONE
-                            },
-                            ..Default::default()
-                        };
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(text, 0.0, text_format);
-                        ui.fonts(|fonts| fonts.layout_job(job))
-                    };
-                    let output = ui
-                        .allocate_ui_with_layout(
-                            egui::vec2(width, fragment_render_height(fragment, options.zoom)),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(width);
-                                egui::TextEdit::multiline(&mut fragment.text)
-                                    .id(id)
-                                    .cursor_at_end(false)
-                                    .desired_rows(line_count)
-                                    .desired_width(width)
-                                    .font(font.clone())
-                                    .text_color(egui::Color32::BLACK)
-                                    .layouter(&mut layouter)
-                                    .frame(false)
-                                    .show(ui)
-                            },
-                        )
-                        .inner;
-                    if output.response.double_clicked() {
-                        if let Some(pointer) = output.response.interact_pointer_pos() {
-                            let cursor = output.galley.cursor_from_pos(pointer - output.galley_pos);
-                            let (start, end) =
-                                liteoffice::text_document::TextDocument::unicode_word_range(
-                                    &fragment.text,
-                                    cursor.ccursor.index,
-                                );
-                            let mut state = output.state.clone();
-                            state
-                                .cursor
-                                .set_char_range(Some(egui::text::CCursorRange::two(
-                                    egui::text::CCursor::new(start),
-                                    egui::text::CCursor::new(end),
-                                )));
-                            state.store(ui.ctx(), id);
-                        }
-                    }
-                    output
-                })
-                .inner;
-            let response = &text_output.response;
-            if response.clicked() || response.gained_focus() {
-                *options.selected_fragment_id = Some(fragment.id);
-                if response.clicked() {
-                    *options.select_all_docx = false;
+        let mut append = |part: &str, format: TextFormat| {
+            let indent = if job.sections.is_empty() {
+                first_line
+            } else {
+                0.0
+            };
+            job.append(part, indent, format);
+        };
+        let format_of = |fragment: &liteoffice::docx::TextFragment| {
+            text_format(
+                ui.ctx(),
+                render,
+                &source.layout,
+                fragment.style.font,
+                fragment_point_size(fragment),
+                fragment.visible_format(),
+                fragment.style.color,
+            )
+        };
+        if edited.is_some() && shown.is_none() {
+            // Pasted control characters are dropped by the model; keep this
+            // single frame consistent with the editor's own buffer.
+            append(text, format_of(&source.fragments[0]));
+        } else {
+            for fragment in &shown.unwrap_or(source).fragments {
+                let format = format_of(fragment);
+                let range = offset..offset + fragment.text.len();
+                offset = range.end;
+                if edited.is_some() || matches.is_empty() {
+                    append(&fragment.text, format);
+                    continue;
                 }
-            }
-            if response.changed() && fragment.text.ends_with('\n') {
-                if let Some(prefix) = next_list_prefix(&fragment.text) {
-                    fragment.text.push_str(&prefix);
-                    if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
-                        state
-                            .cursor
-                            .set_char_range(Some(egui::text::CCursorRange::one(
-                                egui::text::CCursor::new(fragment.text.chars().count()),
-                            )));
-                        state.store(ui.ctx(), id);
-                        ui.memory_mut(|memory| memory.request_focus(id));
-                    }
+                for (part, background) in highlighted_parts(&range, &matches, active.as_ref()) {
+                    let mut format = format.clone();
+                    format.background = background;
+                    append(&text[part], format);
                 }
-            }
-            // A singleline TextEdit surrenders focus to Enter. In the DOCX
-            // fragment editor Enter must not end the editing session: keep the
-            // caret in the field so the next typed character still lands here.
-            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                ui.memory_mut(|memory| memory.request_focus(id));
-            }
-            if active && options.scroll_to_match {
-                ui.scroll_to_rect(response.rect, Some(egui::Align::Center));
-            }
-            if focus_now || (options.reveal_focused && response.has_focus()) {
-                // Minimal scrolling, only when needed: at high zoom the top
-                // margin may otherwise place the first caret below a short
-                // viewport. Do not force Align::Min in both axes.
-                response.scroll_to_me(None);
             }
         }
+        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+        align_rows(
+            galley,
+            &geometry,
+            source.alignment,
+            first_line,
+            &tabs,
+            ui.ctx().pixels_per_point(),
+        )
     };
-    match paragraph.alignment {
-        ParagraphAlignment::Center => ui.horizontal_centered(render_fragments),
-        ParagraphAlignment::Left => ui.horizontal_wrapped(render_fragments),
+
+    let mut text = original.clone();
+    let fill = if *render.select_all_docx {
+        egui::Color32::from_rgb(255, 226, 170)
+    } else {
+        egui::Color32::TRANSPARENT
     };
+    let output = ui
+        .horizontal_top(|ui| {
+            ui.add_space(geometry.left);
+            egui::Frame::none()
+                .fill(fill)
+                .show(ui, |ui| {
+                    ui.visuals_mut().selection.bg_fill = crate::ui_theme::selection();
+                    egui::TextEdit::multiline(&mut text)
+                        .id(id)
+                        .cursor_at_end(false)
+                        .desired_rows(1)
+                        .desired_width(geometry.width)
+                        .margin(egui::Margin::ZERO)
+                        .font(egui::FontId::proportional(1.0))
+                        .text_color(egui::Color32::BLACK)
+                        .layouter(&mut layouter)
+                        .frame(false)
+                        .show(ui)
+                })
+                .inner
+        })
+        .inner;
+    let response = &output.response;
+    if response.double_clicked() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let cursor = output.galley.cursor_from_pos(pointer - output.galley_pos);
+            let (start, end) = liteoffice::text_document::TextDocument::unicode_word_range(
+                &text,
+                cursor.ccursor.index,
+            );
+            let mut state = output.state.clone();
+            state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(start),
+                CCursor::new(end),
+            )));
+            state.store(ui.ctx(), id);
+        }
+    }
+    if text != original {
+        // Deleting back to a line end must not bring the list prefix back.
+        if text.len() > original.len() && text.ends_with('\n') {
+            if let Some(prefix) = next_list_prefix(&text) {
+                text.push_str(&prefix);
+                if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
+                    let end = CCursor::new(text.chars().count());
+                    state.cursor.set_char_range(Some(CCursorRange::one(end)));
+                    state.store(ui.ctx(), id);
+                    ui.memory_mut(|memory| memory.request_focus(id));
+                }
+            }
+        }
+        paragraph.set_text(&text);
+    }
+    if response.clicked() {
+        *options.select_all_docx = false;
+    }
+    if response.clicked() || response.has_focus() {
+        // The caret decides which run the font controls act on.
+        if let Some(range) = output.cursor_range {
+            let caret = range.primary.ccursor.index;
+            *options.selected_fragment_id = fragment_at(paragraph, caret);
+        }
+    }
+    if let Some(hit) = active.filter(|_| options.scroll_to_match) {
+        let start = original.get(..hit.start).unwrap_or_default();
+        let cursor = output
+            .galley
+            .from_ccursor(CCursor::new(start.chars().count()));
+        let rect = output.galley.pos_from_cursor(&cursor);
+        ui.scroll_to_rect(
+            rect.translate(output.galley_pos.to_vec2()),
+            Some(egui::Align::Center),
+        );
+    }
+    if focus_now || (options.reveal_focused && response.has_focus()) {
+        // Minimal scrolling, only when needed: at high zoom the top margin may
+        // otherwise place the first caret below a short viewport. Reveal the
+        // caret, not the paragraph: that is wider than a zoomed-in window.
+        let cursor = output
+            .cursor_range
+            .map_or_else(Default::default, |range| range.primary);
+        let caret = output.galley.pos_from_cursor(&cursor);
+        ui.scroll_to_rect(caret.translate(output.galley_pos.to_vec2()), None);
+    }
+}
+
+/// The run that receives text typed at this character position.
+fn fragment_at(paragraph: &Paragraph, caret: usize) -> Option<usize> {
+    let mut end = 0;
+    paragraph
+        .fragments
+        .iter()
+        .find(|fragment| {
+            end += fragment.text.chars().count();
+            caret <= end
+        })
+        .or(paragraph.fragments.last())
+        .map(|fragment| fragment.id)
+}
+
+/// Split one fragment at the edges of search hits.
+fn highlighted_parts(
+    fragment: &Range<usize>,
+    matches: &[Range<usize>],
+    active: Option<&Range<usize>>,
+) -> Vec<(Range<usize>, egui::Color32)> {
+    let mut parts = Vec::new();
+    let mut position = fragment.start;
+    for hit in matches {
+        let start = hit.start.clamp(position, fragment.end);
+        let end = hit.end.clamp(start, fragment.end);
+        if start == end {
+            continue;
+        }
+        if start > position {
+            parts.push((position..start, egui::Color32::TRANSPARENT));
+        }
+        let color = if active == Some(hit) {
+            egui::Color32::from_rgb(255, 214, 120)
+        } else {
+            egui::Color32::from_rgb(255, 244, 185)
+        };
+        parts.push((start..end, color));
+        position = end;
+    }
+    if position < fragment.end || parts.is_empty() {
+        parts.push((position..fragment.end, egui::Color32::TRANSPARENT));
+    }
+    parts
 }
 
 pub(crate) fn render_table_row(
@@ -255,17 +564,21 @@ pub(crate) fn render_table_row(
                         .inner_margin(4.0 * options.zoom)
                         .show(ui, |ui| {
                             ui.set_min_width(*cell_width - 8.0 * options.zoom);
-                            for (index, paragraph_index) in cell.iter().enumerate() {
-                                options.content_width = *cell_width - 8.0 * options.zoom;
+                            ui.set_min_height(row_height - 8.0 * options.zoom);
+                            options.content_width = *cell_width - 8.0 * options.zoom;
+                            let mut previous_after = None;
+                            for paragraph_index in cell {
+                                let paragraph = &model.paragraphs[*paragraph_index];
+                                let (before, after) = paragraph_spacing(paragraph, options.zoom);
+                                if let Some(previous) = previous_after.replace(after) {
+                                    ui.add_space(before.max(previous));
+                                }
                                 render_paragraph(
                                     ui,
                                     &mut model.paragraphs[*paragraph_index],
                                     *paragraph_index,
                                     options,
                                 );
-                                if index + 1 < cell.len() {
-                                    ui.add_space(PARAGRAPH_GAP * options.zoom);
-                                }
                             }
                         });
                 },

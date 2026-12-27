@@ -146,6 +146,7 @@ mod tests {
                         run_id: 0,
                         font_size_half_points: None,
                         format: Default::default(),
+                        style: Default::default(),
                     }],
                     ..Default::default()
                 },
@@ -156,6 +157,7 @@ mod tests {
                         run_id: 0,
                         font_size_half_points: None,
                         format: Default::default(),
+                        style: Default::default(),
                     }],
                     ..Default::default()
                 },
@@ -169,6 +171,7 @@ mod tests {
                     grid_widths: vec![],
                 },
             ],
+            ..Default::default()
         };
         let html = document("T & T", &model);
         assert!(html.contains("<title>T &amp; T</title>"));

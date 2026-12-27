@@ -226,7 +226,10 @@ impl NotOfficeApp {
                         self.print_document();
                     }
                     self.recent_menu_button(ui);
-                    if ui
+                    // A narrow window has no room for this wide button next to the
+                    // zoom controls; the File menu always offers the command.
+                    if ui.available_width() > 520.0
+                        && ui
                         .add_enabled(
                             self.docx.is_some()
                                 || self.legacy_doc.is_some()
@@ -1002,7 +1005,7 @@ impl NotOfficeApp {
                 } else {
                     self.selected_fragment_id
                         .and_then(|id| package.model.fragment(id))
-                        .and_then(|fragment| fragment.font_size_half_points)
+                        .and_then(|fragment| fragment.size_half_points())
                 };
                 (
                     shown,
@@ -1346,10 +1349,34 @@ impl NotOfficeApp {
                     .color(theme::muted()),
                 );
                 ui.add_space(8.0);
+                if self
+                    .docx
+                    .as_ref()
+                    .is_some_and(|package| package.model.page.is_some())
+                {
+                    let mut from_document = !self.ignore_document_page;
+                    if ui
+                        .checkbox(
+                            &mut from_document,
+                            tr!(
+                                "Поля и ориентация как в документе",
+                                "Margins and orientation from the document"
+                            ),
+                        )
+                        .changed()
+                    {
+                        self.ignore_document_page = !from_document;
+                        self.sync_document_page();
+                    }
+                    ui.add_space(4.0);
+                }
                 ui.horizontal(|ui| {
+                    let from_document = self.print_settings.document.is_some();
                     ui.label(RichText::new(tr!("Ориентация", "Orientation")).size(11.5).color(theme::muted()));
-                    ui.selectable_value(&mut self.print_settings.landscape, false, tr!("Книжная", "Portrait"));
-                    ui.selectable_value(&mut self.print_settings.landscape, true, tr!("Альбомная", "Landscape"));
+                    ui.add_enabled_ui(!from_document, |ui| {
+                        ui.selectable_value(&mut self.print_settings.landscape, false, tr!("Книжная", "Portrait"));
+                        ui.selectable_value(&mut self.print_settings.landscape, true, tr!("Альбомная", "Landscape"));
+                    });
                 });
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -1362,7 +1389,8 @@ impl NotOfficeApp {
                         "Влияют на печать и разбиение. Вёрстка исходного DOCX не меняется; поля для произвольного фрагмента текста форматом DOCX не поддерживаются.",
                         "Affect printing and pagination. The original DOCX layout is unchanged; per-fragment margins are not supported by the DOCX format."
                     ));
-                    ui.add(
+                    ui.add_enabled(
+                        self.print_settings.document.is_none(),
                         egui::DragValue::new(&mut self.print_settings.margin_mm)
                             .range(5.0..=40.0)
                             .speed(0.5)
