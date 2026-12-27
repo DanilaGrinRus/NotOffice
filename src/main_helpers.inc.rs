@@ -39,7 +39,6 @@ fn spawn_blank_text_window() -> Result<(), String> {
 /// Command-line flag that opens a window with an empty text document.
 const BLANK_TEXT_FLAG: &str = "--blank-text";
 
-const PARAGRAPH_GAP: f32 = 10.0;
 const FRAGMENT_HEIGHT: f32 = 24.0;
 const FRAGMENT_MIN_WIDTH: f32 = 36.0;
 

@@ -13,8 +13,20 @@ fn paragraph(text: &str) -> Paragraph {
             run_id: 0,
             font_size_half_points: None,
             format: Default::default(),
+            style: Default::default(),
         }],
         ..Paragraph::default()
+    }
+}
+
+/// Text of a printed paragraph, whichever record carries it.
+fn printed_text(block: &print::PrintBlock) -> Option<String> {
+    match block {
+        print::PrintBlock::Text(text) => Some(text.clone()),
+        print::PrintBlock::Rich(paragraph) => {
+            Some(paragraph.runs.iter().map(|run| run.text.as_str()).collect())
+        }
+        _ => None,
     }
 }
 
@@ -24,6 +36,7 @@ fn document(paragraphs: Vec<Paragraph>) -> DocumentModel {
             .map(DocumentBlock::Paragraph)
             .collect(),
         paragraphs,
+        ..Default::default()
     }
 }
 
@@ -237,7 +250,7 @@ fn screen_preview_paints_the_docx_image_and_scales_it_without_editing_the_model(
                 rect = render_docx_image(ui, Some(&texture), [144.0, 72.0], zoom).rect;
             });
         });
-        assert_eq!(rect.size(), egui::vec2(144.0, 72.0) * zoom);
+        assert_eq!(rect.size(), egui::vec2(192.0, 96.0) * zoom);
         let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
         assert!(meshes.iter().any(|primitive| matches!(&primitive.primitive,
                 egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == texture.id() && !mesh.vertices.is_empty())));
@@ -324,6 +337,7 @@ fn windows_pdf_fixture_regression() {
             margin_mm,
             print_page_numbers: numbers,
             image_scale: print::ImageScale::OriginalSize,
+            document: None,
         };
         let blocks = docx_print_blocks(&package.model, &package.images, settings);
         let manifest_path = folder.join(format!("{name}.manifest"));

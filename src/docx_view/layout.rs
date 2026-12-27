@@ -1,60 +1,157 @@
-use crate::{print, FRAGMENT_HEIGHT, FRAGMENT_MIN_WIDTH, PARAGRAPH_GAP};
-use liteoffice::docx::{DocumentBlock, DocumentModel, DocxImage, Paragraph, TableRow};
+use super::fonts::{advance_em, document_face, Face};
+use crate::{print, FRAGMENT_HEIGHT, FRAGMENT_MIN_WIDTH};
+use liteoffice::docx::{
+    DocumentBlock, DocumentModel, DocxImage, LineRule, Paragraph, ParagraphLayout, TableRow,
+    TextFragment,
+};
 use std::ops::Range;
 
-pub(crate) fn estimated_fragment_width(
-    text: &str,
-    content_width: f32,
-    zoom: f32,
-    size_pt: f32,
-) -> f32 {
-    let longest = text
-        .split('\n')
-        .map(|line| line.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max(3);
-    (longest as f32 * size_pt * 0.72 * zoom + 12.0)
-        .max(FRAGMENT_MIN_WIDTH)
-        .min(content_width)
+/// Screen pixels per typographic point at 100% zoom, as in every other view.
+pub(crate) const PIXELS_PER_POINT: f32 = 96.0 / 72.0;
+const DEFAULT_POINT_SIZE: f32 = 12.0;
+
+pub(crate) fn twips_to_pixels(twips: f32, zoom: f32) -> f32 {
+    twips / 20.0 * PIXELS_PER_POINT * zoom
 }
 
-pub(crate) fn fragment_point_size(fragment: &liteoffice::docx::TextFragment) -> f32 {
-    fragment
-        .font_size_half_points
-        .map(|size| size as f32 / 2.0)
-        .unwrap_or(12.0)
+pub(crate) fn point_size(half_points: Option<u16>) -> f32 {
+    half_points.map_or(DEFAULT_POINT_SIZE, |size| f32::from(size) / 2.0)
 }
 
-pub(crate) fn fragment_render_height(fragment: &liteoffice::docx::TextFragment, zoom: f32) -> f32 {
-    let lines = fragment.text.split('\n').count().max(1) as f32;
-    (fragment_point_size(fragment) * (96.0 / 72.0) * 1.35).max(FRAGMENT_HEIGHT) * lines * zoom
+pub(crate) fn fragment_point_size(fragment: &TextFragment) -> f32 {
+    point_size(fragment.size_half_points())
+}
+
+/// Apply the paragraph line spacing to a natural line height in pixels.
+pub(crate) fn spaced_line_height(natural: f32, layout: &ParagraphLayout, zoom: f32) -> f32 {
+    if layout.line == 0 {
+        return natural;
+    }
+    match layout.line_rule {
+        LineRule::Auto => natural * layout.line as f32 / 240.0,
+        LineRule::AtLeast => natural.max(twips_to_pixels(layout.line as f32, zoom)),
+        LineRule::Exact => twips_to_pixels(layout.line as f32, zoom),
+    }
+}
+
+/// Paragraph geometry shared by the page plan and the renderer, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ParagraphBox {
+    pub(crate) left: f32,
+    pub(crate) width: f32,
+    /// Extra indent of the first line.
+    pub(crate) first_line: f32,
+    /// Extra indent of every line but the first.
+    pub(crate) hanging: f32,
+}
+
+impl ParagraphBox {
+    pub(crate) fn new(layout: &ParagraphLayout, content_width: f32, zoom: f32) -> Self {
+        let pixels = |twips: i32| twips_to_pixels(twips as f32, zoom);
+        let indent = pixels(layout.left).max(0.0);
+        let first = pixels(layout.first_line);
+        // A list label is painted into the hanging space, so all text lines
+        // start at the same place. Otherwise the first line itself starts there.
+        let left = if first < 0.0 && layout.label.is_none() {
+            (indent + first).max(0.0)
+        } else {
+            indent
+        };
+        let left = left.min((content_width - FRAGMENT_MIN_WIDTH).max(0.0));
+        let width = (content_width - left - pixels(layout.right).max(0.0)).max(FRAGMENT_MIN_WIDTH);
+        Self {
+            left,
+            width,
+            first_line: first.clamp(0.0, width / 2.0),
+            hanging: (indent - left).clamp(0.0, width / 2.0),
+        }
+    }
+
+    pub(crate) fn wrap_width(&self) -> f32 {
+        self.width - self.hanging
+    }
 }
 
 pub(crate) fn estimated_paragraph_height(
     paragraph: &Paragraph,
+    fonts: &[String],
     content_width: f32,
     zoom: f32,
 ) -> f32 {
-    let mut total_height = 0.0;
-    let mut row_height = FRAGMENT_HEIGHT * zoom;
-    let mut used_width = 0.0;
-    for fragment in &paragraph.fragments {
-        let width = estimated_fragment_width(
-            &fragment.text,
-            content_width,
-            zoom,
-            fragment_point_size(fragment),
-        );
-        if used_width > 0.0 && used_width + width > content_width {
-            total_height += row_height;
-            row_height = FRAGMENT_HEIGHT * zoom;
-            used_width = 0.0;
-        }
-        row_height = row_height.max(fragment_render_height(fragment, zoom));
-        used_width += width;
+    let layout = &paragraph.layout;
+    let geometry = ParagraphBox::new(layout, content_width, zoom);
+    let wrap_width = geometry.wrap_width();
+    let line_height = |face: Option<&Face>, points: f32| {
+        let natural = points * PIXELS_PER_POINT * zoom * face.map_or(1.33, |face| face.line);
+        spaced_line_height(natural, layout, zoom)
+    };
+    if paragraph.fragments.is_empty() {
+        let face = document_face(fonts, layout.mark.font);
+        return line_height(face, point_size(layout.mark.size));
     }
-    total_height + row_height
+    let mut total = 0.0;
+    let mut x = geometry.first_line;
+    let mut row = 0.0_f32;
+    // The word being measured may span several runs.
+    let mut word_width = 0.0;
+    let mut word_height = 0.0_f32;
+    for fragment in &paragraph.fragments {
+        let face = document_face(fonts, fragment.style.font);
+        let points = fragment_point_size(fragment);
+        let em = points * PIXELS_PER_POINT * zoom;
+        let height = line_height(face, points);
+        let bold = fragment.visible_format().bold;
+        if fragment.text.is_empty() {
+            word_height = word_height.max(height);
+        }
+        for c in fragment.text.chars() {
+            word_height = word_height.max(height);
+            if c == '\n' {
+                total += row.max(word_height);
+                x = 0.0;
+                row = 0.0;
+                (word_width, word_height) = (0.0, height);
+                continue;
+            }
+            let advance = advance_em(c, face, bold) * em;
+            if c.is_whitespace() {
+                // Trailing spaces hang beyond the edge instead of wrapping.
+                x += word_width + advance;
+                row = row.max(word_height);
+                (word_width, word_height) = (0.0, 0.0);
+                continue;
+            }
+            if x + word_width + advance > wrap_width {
+                if x > 0.0 {
+                    total += row;
+                    x = 0.0;
+                } else {
+                    total += word_height;
+                    word_width = 0.0;
+                }
+                row = 0.0;
+            }
+            word_width += advance;
+        }
+    }
+    total + row.max(word_height)
+}
+
+/// Space before and after a block. Neighbours share the larger of the two.
+pub(crate) fn paragraph_spacing(paragraph: &Paragraph, zoom: f32) -> (f32, f32) {
+    let layout = &paragraph.layout;
+    (
+        twips_to_pixels(layout.before as f32, zoom),
+        twips_to_pixels(layout.after as f32, zoom),
+    )
+}
+
+pub(crate) fn block_spacing(block: &FlowBlock, model: &DocumentModel, zoom: f32) -> (f32, f32) {
+    match block {
+        FlowBlock::Paragraph(index) => paragraph_spacing(&model.paragraphs[*index], zoom),
+        FlowBlock::Image { .. } => (0.0, 4.0 * zoom),
+        FlowBlock::TableRow { .. } => (0.0, 0.0),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -191,21 +288,22 @@ pub(crate) fn estimated_table_row_height(
                 .get(cell_index)
                 .copied()
                 .unwrap_or(FRAGMENT_MIN_WIDTH);
-            cell.iter()
-                .enumerate()
-                .fold(0.0, |height, (index, paragraph_index)| {
-                    height
-                        + estimated_paragraph_height(
-                            &model.paragraphs[*paragraph_index],
-                            cell_width,
-                            zoom,
-                        )
-                        + if index == 0 {
-                            0.0
-                        } else {
-                            PARAGRAPH_GAP * zoom
-                        }
-                })
+            let mut previous_after = None;
+            cell.iter().fold(0.0, |height, index| {
+                let paragraph = &model.paragraphs[*index];
+                let (before, after) = paragraph_spacing(paragraph, zoom);
+                let gap = previous_after
+                    .replace(after)
+                    .map_or(0.0, |a: f32| a.max(before));
+                height
+                    + gap
+                    + estimated_paragraph_height(
+                        paragraph,
+                        &model.fonts,
+                        cell_width - 8.0 * zoom,
+                        zoom,
+                    )
+            })
         })
         .fold(FRAGMENT_HEIGHT * zoom, f32::max)
         + 8.0 * zoom
@@ -218,9 +316,9 @@ pub(crate) fn estimated_block_height(
     zoom: f32,
 ) -> f32 {
     match block {
-        FlowBlock::Image { size_pt, .. } => size_pt[1] * zoom,
+        FlowBlock::Image { size_pt, .. } => size_pt[1] * PIXELS_PER_POINT * zoom,
         FlowBlock::Paragraph(index) => {
-            estimated_paragraph_height(&model.paragraphs[*index], content_width, zoom)
+            estimated_paragraph_height(&model.paragraphs[*index], &model.fonts, content_width, zoom)
         }
         FlowBlock::TableRow {
             row,
@@ -249,20 +347,24 @@ pub(crate) fn paginate_blocks(
     let mut pages = Vec::new();
     let mut page_start = 0;
     let mut used_height = 0.0;
+    let mut previous_after = 0.0;
     for (index, block) in blocks.iter().enumerate() {
         let block_height = estimated_block_height(block, model, content_width, zoom);
-        let required_height = if used_height == 0.0 {
-            block_height
-        } else {
-            PARAGRAPH_GAP * zoom + block_height
-        };
-        if used_height > 0.0 && used_height + required_height > content_height {
+        let (before, after) = block_spacing(block, model, zoom);
+        let required_height = before.max(previous_after) + block_height;
+        let break_before = matches!(
+            block,
+            FlowBlock::Paragraph(index) if model.paragraphs[*index].layout.page_break_before
+        );
+        let overflows = used_height > 0.0 && used_height + required_height > content_height;
+        if index > page_start && (break_before || overflows) {
             pages.push(page_start..index);
             page_start = index;
-            used_height = block_height;
+            used_height = before + block_height;
         } else {
             used_height += required_height;
         }
+        previous_after = after;
         let break_after = match block {
             FlowBlock::Paragraph(paragraph_index) => {
                 model.paragraphs[*paragraph_index].page_break_after
@@ -277,6 +379,7 @@ pub(crate) fn paginate_blocks(
             pages.push(page_start..index + 1);
             page_start = index + 1;
             used_height = 0.0;
+            previous_after = 0.0;
         }
     }
     pages.push(page_start..blocks.len());
@@ -306,77 +409,106 @@ pub(crate) fn docx_preview_plan(
     zoom: f32,
 ) -> (Vec<FlowBlock>, Vec<Range<usize>>) {
     let settings = settings.sanitized();
-    let points_per_mm = 72.0 / 25.4;
-    let content_width = settings.printable_width_mm() * points_per_mm * zoom;
+    let pixels_per_mm = PIXELS_PER_POINT * 72.0 / 25.4;
+    let content_width = settings.printable_width_mm() * pixels_per_mm * zoom;
     let footer = if settings.print_page_numbers {
-        21.6
+        21.6 * PIXELS_PER_POINT
     } else {
         0.0
     };
-    let content_height = (settings.printable_height_mm() * points_per_mm - footer) * zoom;
+    let content_height = (settings.printable_height_mm() * pixels_per_mm - footer) * zoom;
     let flow = document_flow_with_images(model, images, settings);
     let ranges = paginate_blocks(&flow, model, content_width, content_height, zoom);
     (flow, ranges)
 }
 
-// DOCX preview and print share these approximate page boundaries. This keeps
-// explicit w:br page breaks, orientation and margins aligned with the manifest.
+// Print lays out the same formatted paragraphs with the printer's own metrics.
+// Only page breaks written in the document are forced: repeating the screen
+// estimate as well would leave nearly empty sheets when the two differ by a line.
 pub(crate) fn docx_print_blocks(
     model: &DocumentModel,
     images: &[liteoffice::docx::DocxImage],
     settings: print::PageSettings,
 ) -> Vec<print::PrintBlock> {
-    let (flow, ranges) = docx_preview_plan(model, images, settings, 1.0);
     let mut blocks = Vec::new();
-    for (page_index, range) in ranges.iter().enumerate() {
-        if page_index > 0 {
+    let mut break_pending = false;
+    for block in document_flow_with_images(model, images, settings) {
+        let (printed, break_before, break_after) = match block {
+            FlowBlock::Image {
+                index,
+                size_pt,
+                page_break_after,
+            } => (
+                print::PrintBlock::SizedImage {
+                    bytes: images[index].bytes.clone(),
+                    width_pt: size_pt[0],
+                    height_pt: size_pt[1],
+                },
+                false,
+                page_break_after,
+            ),
+            FlowBlock::Paragraph(index) => {
+                let paragraph = &model.paragraphs[index];
+                let image_follows = images.iter().any(|image| image.paragraph_index == index);
+                (
+                    print::PrintBlock::Rich(print_paragraph(paragraph, &model.fonts)),
+                    paragraph.layout.page_break_before,
+                    paragraph.page_break_after && !image_follows,
+                )
+            }
+            FlowBlock::TableRow { row, .. } => {
+                let cells = row.cells.iter().map(|cell| {
+                    cell.iter()
+                        .filter_map(|index| model.paragraphs.get(*index))
+                        .map(Paragraph::text)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+                (print::PrintBlock::TableRow(cells.collect()), false, false)
+            }
+        };
+        if (break_pending || break_before) && !blocks.is_empty() {
             blocks.push(print::PrintBlock::PageBreak);
         }
-        for block_index in range.clone() {
-            let text = match &flow[block_index] {
-                FlowBlock::Image { index, size_pt, .. } => {
-                    blocks.push(print::PrintBlock::SizedImage {
-                        bytes: images[*index].bytes.clone(),
-                        width_pt: size_pt[0],
-                        height_pt: size_pt[1],
-                    });
-                    continue;
-                }
-                FlowBlock::Paragraph(index) => model
-                    .paragraphs
-                    .get(*index)
-                    .map(|paragraph| {
-                        paragraph
-                            .fragments
-                            .iter()
-                            .map(|fragment| fragment.text.as_str())
-                            .collect::<String>()
-                    })
-                    .unwrap_or_default(),
-                FlowBlock::TableRow { row, .. } => {
-                    blocks.push(print::PrintBlock::TableRow(
-                        row.cells
-                            .iter()
-                            .map(|cell| {
-                                cell.iter()
-                                    .filter_map(|index| model.paragraphs.get(*index))
-                                    .map(|paragraph| {
-                                        paragraph
-                                            .fragments
-                                            .iter()
-                                            .map(|fragment| fragment.text.as_str())
-                                            .collect::<String>()
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(" ")
-                            })
-                            .collect::<Vec<_>>(),
-                    ));
-                    continue;
-                }
-            };
-            blocks.push(print::PrintBlock::Text(text));
-        }
+        break_pending = break_after;
+        blocks.push(printed);
     }
     blocks
+}
+
+fn print_paragraph(paragraph: &Paragraph, fonts: &[String]) -> print::RichParagraph {
+    let layout = &paragraph.layout;
+    let points = |twips: i32| twips as f32 / 20.0;
+    let font_name = |index| document_face(fonts, index).map(|face: &Face| face.name.to_owned());
+    print::RichParagraph {
+        runs: paragraph
+            .fragments
+            .iter()
+            .map(|fragment| {
+                let format = fragment.visible_format();
+                print::RichRun {
+                    text: fragment.text.clone(),
+                    font: font_name(fragment.style.font),
+                    size: fragment_point_size(fragment),
+                    bold: format.bold,
+                    italic: format.italic,
+                    underline: format.underline,
+                    strike: format.strike,
+                    color: fragment.style.color,
+                }
+            })
+            .collect(),
+        alignment: paragraph.alignment,
+        left: points(layout.left),
+        right: points(layout.right),
+        first_line: points(layout.first_line),
+        before: points(layout.before as i32),
+        after: points(layout.after as i32),
+        line: layout.line,
+        line_rule: layout.line_rule,
+        label: layout.label.clone(),
+        tabs: layout.tabs.iter().copied().map(points).collect(),
+        mark_font: font_name(layout.mark.font),
+        mark_size: point_size(layout.mark.size),
+    }
 }

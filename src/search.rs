@@ -241,6 +241,7 @@ mod tests {
                         text: text.to_string(),
                         font_size_half_points: None,
                         format: Default::default(),
+                        style: Default::default(),
                     })
                     .collect(),
                 ..Default::default()

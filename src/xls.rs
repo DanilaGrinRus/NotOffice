@@ -263,7 +263,7 @@ mod tests {
             Cell::new((1, 2), Data::String("Budget".into())),
             Cell::new((3, 4), Data::Int(42)),
         ]);
-        let model = spreadsheet_from_range("Sheet1".into(), range).unwrap();
+        let model = spreadsheet_from_range("Sheet1".into(), range.unwrap()).unwrap();
         assert_eq!(model.cell_value(1, 2), "Budget");
         assert_eq!(model.cell_value(3, 4), "42");
         assert_eq!((model.row_count, model.column_count), (4, 5));

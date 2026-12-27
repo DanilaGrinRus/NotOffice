@@ -1,5 +1,7 @@
-use quick_xml::events::{BytesStart, BytesText, Event};
-use quick_xml::{Reader, Writer};
+use crate::docx_style::{flag, ListCounters, ParaProps, RunProps, StyleSheet};
+use crate::xml_text::text_part;
+use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::{Reader, Writer, XmlVersion};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -39,6 +41,89 @@ pub struct TextFragment {
     /// Explicit w:sz value in half-points; None inherits document styles.
     pub font_size_half_points: Option<u16>,
     pub format: RunFormat,
+    /// Appearance inherited from styles; for display only, never saved.
+    #[serde(default)]
+    pub style: RunStyle,
+}
+
+/// Formatting a run inherits from document, paragraph and character styles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct RunStyle {
+    /// Index into [`DocumentModel::fonts`].
+    pub font: Option<u16>,
+    pub size: Option<u16>,
+    pub format: RunFormat,
+    pub color: Option<[u8; 3]>,
+}
+
+impl TextFragment {
+    pub fn size_half_points(&self) -> Option<u16> {
+        self.font_size_half_points.or(self.style.size)
+    }
+
+    /// Turning an attribute off also cancels the inherited one, as Save does.
+    fn set_format(&mut self, format: RunFormat) -> bool {
+        if self.format == format {
+            return false;
+        }
+        let (old, inherited) = (self.format, &mut self.style.format);
+        inherited.bold &= !(old.bold && !format.bold);
+        inherited.italic &= !(old.italic && !format.italic);
+        inherited.underline &= !(old.underline && !format.underline);
+        inherited.strike &= !(old.strike && !format.strike);
+        self.format = format;
+        true
+    }
+
+    /// Explicit formatting combined with the inherited one.
+    pub fn visible_format(&self) -> RunFormat {
+        let (own, inherited) = (self.format, self.style.format);
+        RunFormat {
+            bold: own.bold || inherited.bold,
+            italic: own.italic || inherited.italic,
+            underline: own.underline || inherited.underline,
+            strike: own.strike || inherited.strike,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum LineRule {
+    /// 240ths of a single line.
+    #[default]
+    Auto,
+    AtLeast,
+    Exact,
+}
+
+/// Resolved paragraph geometry in twentieths of a point; for display only.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct ParagraphLayout {
+    pub left: i32,
+    pub right: i32,
+    /// Relative to `left`; negative values are hanging indents.
+    pub first_line: i32,
+    pub before: u32,
+    pub after: u32,
+    /// Zero means natural single spacing.
+    pub line: u32,
+    pub line_rule: LineRule,
+    pub page_break_before: bool,
+    /// Automatic list number or bullet, which Word does not store as text.
+    pub label: Option<String>,
+    pub tabs: Vec<i32>,
+    /// Style of the paragraph mark; gives empty paragraphs their height.
+    pub mark: RunStyle,
+}
+
+/// Page box from the first `w:sectPr`, in twentieths of a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DocumentPage {
+    pub landscape: bool,
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -47,6 +132,62 @@ pub struct Paragraph {
     /// A Word page break that follows this paragraph.
     pub page_break_after: bool,
     pub alignment: ParagraphAlignment,
+    #[serde(default)]
+    pub layout: ParagraphLayout,
+}
+
+impl Paragraph {
+    pub fn text(&self) -> String {
+        self.fragments
+            .iter()
+            .map(|fragment| fragment.text.as_str())
+            .collect()
+    }
+
+    /// Replace the paragraph text, keeping every unchanged character in the run
+    /// it came from. New text joins the run on the left of the edit.
+    pub fn set_text(&mut self, text: &str) {
+        let old = self.text();
+        // Control characters are illegal in XML 1.0: Word refuses such a file.
+        let new = text
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .filter(|c| !matches!(c, '\u{fffe}' | '\u{ffff}'))
+            .collect::<String>();
+        if old == new || self.fragments.is_empty() {
+            return;
+        }
+        let prefix = old
+            .char_indices()
+            .zip(new.chars())
+            .find(|((_, a), b)| a != b)
+            .map_or(old.len().min(new.len()), |((index, _), _)| index);
+        let suffix = old[prefix..]
+            .chars()
+            .rev()
+            .zip(new[prefix..].chars().rev())
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a.len_utf8())
+            .sum::<usize>();
+        let removed = prefix..old.len() - suffix;
+        let mut inserted = Some(&new[prefix..new.len() - suffix]);
+        let mut start = 0;
+        for fragment in &mut self.fragments {
+            let end = start + fragment.text.len();
+            let from = removed.start.clamp(start, end) - start;
+            let to = removed.end.clamp(start, end) - start;
+            // `<=` keeps typing at a run boundary in the run on the left.
+            let addition = if prefix <= end {
+                inserted.take().unwrap_or_default()
+            } else {
+                ""
+            };
+            if from != to || !addition.is_empty() {
+                fragment.text.replace_range(from..to, addition);
+            }
+            start = end;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -54,6 +195,8 @@ pub enum ParagraphAlignment {
     #[default]
     Left,
     Center,
+    Right,
+    Justify,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -77,6 +220,11 @@ pub struct DocumentModel {
     pub paragraphs: Vec<Paragraph>,
     /// Top-level paragraphs and table rows preserved for approximate display.
     pub blocks: Vec<DocumentBlock>,
+    /// Font names referenced by [`RunStyle::font`].
+    #[serde(default)]
+    pub fonts: Vec<String>,
+    #[serde(default)]
+    pub page: Option<DocumentPage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -90,6 +238,25 @@ pub struct DocxImage {
 }
 
 impl DocumentModel {
+    /// Equality of everything that Save writes. Inherited formatting is resolved
+    /// again on reopen and may legitimately differ after a format edit.
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.blocks == other.blocks
+            && self.paragraphs.len() == other.paragraphs.len()
+            && self.paragraphs.iter().zip(&other.paragraphs).all(|(a, b)| {
+                a.page_break_after == b.page_break_after
+                    && a.alignment == b.alignment
+                    && a.fragments.len() == b.fragments.len()
+                    && a.fragments.iter().zip(&b.fragments).all(|(a, b)| {
+                        a.id == b.id
+                            && a.run_id == b.run_id
+                            && a.text == b.text
+                            && a.font_size_half_points == b.font_size_half_points
+                            && a.format == b.format
+                    })
+            })
+    }
+
     pub fn set_run_font_size(&mut self, fragment_id: usize, half_points: u16) -> bool {
         if !(12..=144).contains(&half_points) {
             return false;
@@ -146,9 +313,8 @@ impl DocumentModel {
         };
         let mut changed = false;
         for fragment in self.paragraphs.iter_mut().flat_map(|p| &mut p.fragments) {
-            if fragment.run_id == run_id && fragment.format != format {
-                fragment.format = format;
-                changed = true;
+            if fragment.run_id == run_id {
+                changed |= fragment.set_format(format);
             }
         }
         changed
@@ -157,10 +323,7 @@ impl DocumentModel {
     pub fn set_all_run_format(&mut self, format: RunFormat) -> bool {
         let mut changed = false;
         for fragment in self.paragraphs.iter_mut().flat_map(|p| &mut p.fragments) {
-            if fragment.format != format {
-                fragment.format = format;
-                changed = true;
-            }
+            changed |= fragment.set_format(format);
         }
         changed
     }
@@ -300,7 +463,7 @@ impl DocxPackage {
                 other => DocxError::Zip(other),
             })?
             .read_to_end(&mut document_xml)?;
-        let model = parse_document_xml(&document_xml)?;
+        let model = parse_styled_document(&document_xml, &style_sheet(&mut archive))?;
         let images = embedded_images(&mut archive, &document_xml)?;
         Ok(Self {
             source,
@@ -417,7 +580,7 @@ impl DocxPackage {
         validate_package(&mut archive)?;
         let mut xml = Vec::new();
         archive.by_name(DOCUMENT_XML)?.read_to_end(&mut xml)?;
-        let model = parse_document_xml(&xml)?;
+        let model = parse_styled_document(&xml, &style_sheet(&mut archive))?;
         let images = embedded_images(&mut archive, &xml)?;
         Ok(Self {
             source: source.to_path_buf(),
@@ -458,7 +621,7 @@ impl DocxPackage {
     pub fn save(&mut self, destination: impl AsRef<Path>) -> Result<(), DocxError> {
         self.save_as(destination.as_ref())?;
         let saved = Self::open(destination)?;
-        if saved.model != self.model {
+        if !saved.model.same_content(&self.model) {
             return Err(DocxError::SourceChanged);
         }
         *self = saved;
@@ -530,7 +693,7 @@ impl DocxPackage {
 
         for index in 0..source_zip.len() {
             let mut entry = source_zip.by_index(index)?;
-            let name = entry.name().to_owned();
+            let name = entry.name()?.into_owned();
             if is_active_docx_part(&name) {
                 // Never propagate macros, embedded OLE/scripts or active UI
                 // payloads through a normal Save. The clean-copy path creates
@@ -561,12 +724,30 @@ impl DocxPackage {
     }
 }
 
+/// Optional formatting parts. A missing or damaged one only loses styling.
+fn style_sheet<R: Read + Seek>(archive: &mut ZipArchive<R>) -> StyleSheet {
+    let mut part = |name: &str| {
+        let mut bytes = Vec::new();
+        archive
+            .by_name(name)
+            .ok()?
+            .take(MAX_DOCX_PART_BYTES)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        Some(bytes)
+    };
+    let styles = part("word/styles.xml");
+    let theme = part("word/theme/theme1.xml");
+    let numbering = part("word/numbering.xml");
+    StyleSheet::from_parts(styles.as_deref(), theme.as_deref(), numbering.as_deref())
+}
+
 fn xml_attribute(event: &BytesStart<'_>, name: &[u8]) -> Option<String> {
     event.attributes().flatten().find_map(|attribute| {
         (attribute.key.as_ref() == name)
             .then(|| {
                 attribute
-                    .unescape_value()
+                    .normalized_value(XmlVersion::Implicit1_0)
                     .ok()
                     .map(|value| value.into_owned())
             })
@@ -638,6 +819,7 @@ fn embedded_images<R: Read + Seek>(
                 paragraph_index = next_paragraph;
                 next_paragraph += 1;
             }
+            Event::Empty(event) if event.name().as_ref() == b"w:p" => next_paragraph += 1,
             Event::Start(event) if event.name().as_ref() == b"w:drawing" => {
                 in_drawing = true;
                 extent = None;
@@ -816,13 +998,13 @@ fn validate_package<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<(), D
     let mut total_uncompressed = 0_u64;
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
-        let name = entry.name();
-        if !is_safe_package_part(name) {
+        let name = entry.name()?.into_owned();
+        if !is_safe_package_part(&name) {
             return Err(DocxError::InvalidPackage(format!(
                 "unsafe part name {name:?}"
             )));
         }
-        if !names.insert(name.to_owned()) {
+        if !names.insert(name.clone()) {
             return Err(DocxError::InvalidPackage(format!(
                 "duplicate part name {name:?}"
             )));
@@ -992,235 +1174,332 @@ fn is_page_break(event: &BytesStart<'_>) -> bool {
         })
 }
 
-fn paragraph_alignment(event: &BytesStart<'_>) -> Option<ParagraphAlignment> {
-    if !is_name(event.name().as_ref(), b"w:jc") {
-        return None;
+/// Tracks which text nodes of a run belong to one editable fragment.
+///
+/// Line breaks and tabs are part of the fragment text, so `t br t` is a single
+/// fragment while two adjacent `w:t` nodes stay separate. The parser and the
+/// writer share these rules; that keeps fragment ids stable across Save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TextSequence {
+    #[default]
+    Closed,
+    AfterText,
+    AfterBreak,
+}
+
+impl TextSequence {
+    /// Returns true when this `w:t` begins a new fragment.
+    fn text(&mut self) -> bool {
+        std::mem::replace(self, Self::AfterText) != Self::AfterBreak
     }
-    event.attributes().flatten().find_map(|attribute| {
-        (attribute.key.as_ref() == b"w:val").then(|| {
-            if attribute.value.as_ref() == b"center" {
-                ParagraphAlignment::Center
-            } else {
-                ParagraphAlignment::Left
-            }
-        })
-    })
+
+    /// Returns true when this break or tab begins a new fragment.
+    fn line_break(&mut self) -> bool {
+        std::mem::replace(self, Self::AfterBreak) == Self::Closed
+    }
 }
 
-fn run_flag_attr(event: &BytesStart<'_>) -> bool {
-    event.attributes().flatten().all(|attribute| {
-        attribute.key.as_ref() != b"w:val"
-            || !matches!(attribute.value.as_ref(), b"0" | b"false" | b"off" | b"none")
-    })
+/// The character shown for an in-line break element. Page and column breaks are
+/// structure rather than text and are always copied through unchanged.
+fn break_character(event: &BytesStart<'_>) -> Option<char> {
+    match event.name().as_ref() {
+        b"w:tab" => Some('\t'),
+        b"w:br" => match xml_attribute(event, b"w:type").as_deref() {
+            None | Some("textWrapping") => Some('\n'),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
-fn font_size_attr(event: &BytesStart<'_>) -> Option<u16> {
-    event.attributes().flatten().find_map(|a| {
-        (a.key.as_ref() == b"w:val")
-            .then(|| {
-                std::str::from_utf8(a.value.as_ref())
-                    .ok()?
-                    .parse::<u16>()
-                    .ok()
-            })
-            .flatten()
+struct RunFrame {
+    id: usize,
+    props: RunProps,
+    sequence: TextSequence,
+    /// Positions of this run's fragments: paragraph index, fragment index.
+    fragments: Vec<(usize, usize)>,
+}
+
+impl RunFrame {
+    fn new(id: usize) -> Self {
+        Self {
+            id,
+            props: RunProps::default(),
+            sequence: TextSequence::default(),
+            fragments: Vec::new(),
+        }
+    }
+}
+
+struct ParagraphFrame {
+    index: usize,
+    props: ParaProps,
+    mark: RunProps,
+}
+
+fn document_page(size: &BytesStart<'_>, margins: Option<&BytesStart<'_>>) -> Option<DocumentPage> {
+    let twips = |event: &BytesStart<'_>, name: &[u8]| {
+        // Negative top/bottom margins mean "exactly"; the distance is the same.
+        xml_attribute(event, name)?
+            .parse::<f32>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(|value| value.abs().min(31_680.0) as u32)
+    };
+    let margins = margins?;
+    Some(DocumentPage {
+        landscape: twips(size, b"w:w")? > twips(size, b"w:h")?,
+        left: twips(margins, b"w:left")?,
+        right: twips(margins, b"w:right")?,
+        top: twips(margins, b"w:top")?,
+        bottom: twips(margins, b"w:bottom")?,
     })
 }
 
 pub fn parse_document_xml(xml: &[u8]) -> Result<DocumentModel, DocxError> {
+    parse_styled_document(xml, &StyleSheet::default())
+}
+
+fn parse_styled_document(xml: &[u8], sheet: &StyleSheet) -> Result<DocumentModel, DocxError> {
     let mut reader = Reader::from_reader(Cursor::new(xml));
     reader.config_mut().trim_text(false);
     let mut buffer = Vec::new();
-    let mut paragraphs = Vec::new();
+    let mut paragraphs: Vec<Paragraph> = Vec::new();
+    let mut contextual = Vec::new();
     let mut blocks = Vec::new();
-    let mut current_paragraph: Option<Paragraph> = None;
+    let mut fonts = Vec::new();
+    let mut counters = ListCounters::default();
+    let mut page_size: Option<BytesStart<'static>> = None;
+    let mut page_margins: Option<BytesStart<'static>> = None;
+    // Text boxes nest whole paragraphs and runs inside a run.
+    let mut open_paragraphs: Vec<ParagraphFrame> = Vec::new();
+    let mut open_runs = vec![RunFrame::new(usize::MAX)];
     let mut table_depth: usize = 0;
     let mut table_rows = Vec::new();
     let mut table_grid_widths = Vec::new();
     let mut current_table_row: Option<TableRow> = None;
     let mut current_table_cell: Option<Vec<usize>> = None;
+    let mut paragraph_props: usize = 0;
+    let mut run_props: usize = 0;
+    // Tracked changes keep the *previous* properties in nested elements.
+    let mut old_props: usize = 0;
+    // mc:Fallback repeats the text of mc:Choice for old applications.
+    let mut fallback: usize = 0;
     let mut in_text = false;
     let mut next_id = 0;
     let mut next_run_id = 0;
-    let mut current_run_id = 0;
-    let mut current_run_size: Option<u16> = None;
-    let mut current_run_format = RunFormat::default();
-    let mut run_fragment_ids: Vec<usize> = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buffer)? {
-            Event::Start(event) if is_name(event.name().as_ref(), b"w:tbl") => {
-                if table_depth == 0 {
-                    table_rows.clear();
-                    table_grid_widths.clear();
+        let raw = reader.read_event_into(&mut buffer)?;
+        let is_start = matches!(raw, Event::Start(_));
+        match raw {
+            Event::Start(event) | Event::Empty(event) => {
+                let qname = event.name();
+                let name = qname.as_ref();
+                if old_props > 0 {
+                    old_props += usize::from(is_start);
+                    buffer.clear();
+                    continue;
                 }
-                table_depth += 1;
-            }
-            Event::Empty(event)
-                if table_depth > 0 && is_name(event.name().as_ref(), b"w:gridCol") =>
-            {
-                if let Some(width) = twips_width(&event) {
-                    table_grid_widths.push(width);
-                }
-            }
-            Event::Empty(event) if is_name(event.name().as_ref(), b"w:t") => {
-                let paragraph = current_paragraph
-                    .as_mut()
-                    .ok_or_else(|| DocxError::InvalidDocumentXml("w:t outside w:p".into()))?;
-                paragraph.fragments.push(TextFragment {
-                    id: next_id,
-                    text: String::new(),
-                    run_id: current_run_id,
-                    font_size_half_points: current_run_size,
-                    format: current_run_format,
-                });
-                run_fragment_ids.push(next_id);
-                next_id += 1;
-            }
-            Event::Empty(event) if is_name(event.name().as_ref(), b"w:br") => {
-                if is_page_break(&event) {
-                    if let Some(paragraph) = current_paragraph.as_mut() {
-                        paragraph.page_break_after = true;
+                match name {
+                    b"w:pPrChange" | b"w:rPrChange" | b"w:sectPrChange" | b"w:tblGridChange" => {
+                        old_props = usize::from(is_start);
                     }
-                } else if let Some(paragraph) = current_paragraph.as_mut() {
-                    if let Some(fragment) = paragraph.fragments.last_mut() {
-                        fragment.text.push('\n');
-                    } else {
-                        paragraph.fragments.push(TextFragment {
-                            id: next_id,
-                            text: "\n".into(),
-                            run_id: current_run_id,
-                            font_size_half_points: current_run_size,
-                            format: current_run_format,
-                        });
-                        run_fragment_ids.push(next_id);
-                        next_id += 1;
+                    b"mc:Fallback" => fallback += usize::from(is_start),
+                    b"w:pPr" => paragraph_props += usize::from(is_start),
+                    b"w:rPr" => run_props += usize::from(is_start),
+                    b"w:pgSz" if page_size.is_none() => page_size = Some(event.to_owned()),
+                    b"w:pgMar" if page_margins.is_none() => page_margins = Some(event.to_owned()),
+                    // Inside w:pPr this is the paragraph mark, not a run.
+                    _ if run_props > 0 && paragraph_props > 0 => {
+                        if let Some(paragraph) = open_paragraphs.last_mut() {
+                            paragraph.mark.read(&event);
+                        }
                     }
-                }
-            }
-            Event::Empty(event) if is_name(event.name().as_ref(), b"w:sz") => {
-                current_run_size = font_size_attr(&event).or(current_run_size);
-            }
-            Event::Empty(event)
-                if is_name(event.name().as_ref(), b"w:b")
-                    || is_name(event.name().as_ref(), b"w:i")
-                    || is_name(event.name().as_ref(), b"w:u")
-                    || is_name(event.name().as_ref(), b"w:strike") =>
-            {
-                let enabled = run_flag_attr(&event);
-                if is_name(event.name().as_ref(), b"w:b") {
-                    current_run_format.bold = enabled;
-                } else if is_name(event.name().as_ref(), b"w:i") {
-                    current_run_format.italic = enabled;
-                } else if is_name(event.name().as_ref(), b"w:u") {
-                    current_run_format.underline = enabled;
-                } else {
-                    current_run_format.strike = enabled;
-                }
-            }
-            Event::Empty(event) => {
-                if let (Some(paragraph), Some(alignment)) =
-                    (current_paragraph.as_mut(), paragraph_alignment(&event))
-                {
-                    paragraph.alignment = alignment;
-                }
-            }
-            Event::Start(event) if is_name(event.name().as_ref(), b"w:r") => {
-                current_run_id = next_run_id;
-                next_run_id += 1;
-                current_run_size = None;
-                current_run_format = RunFormat::default();
-                run_fragment_ids.clear();
-            }
-            Event::Start(event) if is_name(event.name().as_ref(), b"w:sz") => {
-                current_run_size = font_size_attr(&event).or(current_run_size);
-            }
-            Event::End(event) if is_name(event.name().as_ref(), b"w:r") => {
-                for fragment_id in run_fragment_ids.drain(..) {
-                    if let Some(p) = current_paragraph.as_mut() {
-                        if let Some(f) = p.fragments.iter_mut().find(|f| f.id == fragment_id) {
-                            f.font_size_half_points = current_run_size;
-                            f.format = current_run_format;
+                    _ if run_props > 0 => {
+                        if let Some(run) = open_runs.last_mut() {
+                            run.props.read(&event);
+                        }
+                    }
+                    _ if paragraph_props > 0 => {
+                        if let Some(paragraph) = open_paragraphs.last_mut() {
+                            paragraph.props.read(&event);
+                        }
+                    }
+                    b"w:tbl" if is_start => {
+                        if table_depth == 0 {
+                            table_rows.clear();
+                            table_grid_widths.clear();
+                        }
+                        table_depth += 1;
+                    }
+                    b"w:gridCol" if table_depth == 1 => {
+                        if let Some(width) = twips_width(&event) {
+                            table_grid_widths.push(width);
+                        }
+                    }
+                    // Nested tables are flattened into the cell that holds them.
+                    b"w:tr" if is_start && table_depth == 1 => {
+                        current_table_row = Some(TableRow::default());
+                    }
+                    b"w:tc" if is_start && table_depth == 1 => {
+                        current_table_cell = Some(Vec::new());
+                    }
+                    b"w:p" => {
+                        let index = paragraphs.len();
+                        paragraphs.push(Paragraph::default());
+                        contextual.push(Default::default());
+                        if fallback == 0 {
+                            if let Some(cell) = current_table_cell.as_mut() {
+                                cell.push(index);
+                            } else {
+                                blocks.push(DocumentBlock::Paragraph(index));
+                            }
+                        }
+                        if is_start {
+                            open_paragraphs.push(ParagraphFrame {
+                                index,
+                                props: ParaProps::default(),
+                                mark: RunProps::default(),
+                            });
+                        } else {
+                            let (alignment, layout, style) = sheet.paragraph_layout(
+                                &ParaProps::default(),
+                                &RunProps::default(),
+                                &mut counters,
+                                &mut fonts,
+                            );
+                            paragraphs[index].alignment = alignment;
+                            paragraphs[index].layout = layout;
+                            contextual[index] = style;
+                        }
+                    }
+                    b"w:r" if is_start => {
+                        if let Some(outer) = open_runs.last_mut() {
+                            outer.sequence = TextSequence::Closed;
+                        }
+                        open_runs.push(RunFrame::new(next_run_id));
+                        next_run_id += 1;
+                    }
+                    _ => {
+                        let nested = open_runs.len() > 1;
+                        let run = open_runs.last_mut().expect("sentinel run");
+                        let character = (!is_start && nested)
+                            .then(|| break_character(&event))
+                            .flatten();
+                        let is_text = name == b"w:t";
+                        if !is_text && character.is_none() {
+                            run.sequence = TextSequence::Closed;
+                            if is_page_break(&event) {
+                                if let Some(frame) = open_paragraphs.last() {
+                                    paragraphs[frame.index].page_break_after = true;
+                                }
+                            }
+                        } else {
+                            let begins = if is_text {
+                                run.sequence.text()
+                            } else {
+                                run.sequence.line_break()
+                            };
+                            let index = open_paragraphs
+                                .last()
+                                .ok_or_else(|| {
+                                    DocxError::InvalidDocumentXml("w:t outside w:p".into())
+                                })?
+                                .index;
+                            let fragments = &mut paragraphs[index].fragments;
+                            if begins {
+                                run.fragments.push((index, fragments.len()));
+                                fragments.push(TextFragment {
+                                    id: next_id,
+                                    text: String::new(),
+                                    run_id: run.id,
+                                    font_size_half_points: None,
+                                    format: RunFormat::default(),
+                                    style: RunStyle::default(),
+                                });
+                                next_id += 1;
+                            }
+                            if let (Some(c), Some(fragment)) = (character, fragments.last_mut()) {
+                                fragment.text.push(c);
+                            }
+                            in_text = is_text && is_start;
                         }
                     }
                 }
-                current_run_size = None;
             }
-            Event::Start(event) if table_depth > 0 && is_name(event.name().as_ref(), b"w:tr") => {
-                current_table_row = Some(TableRow::default());
-            }
-            Event::Start(event) if table_depth > 0 && is_name(event.name().as_ref(), b"w:tc") => {
-                current_table_cell = Some(Vec::new());
-            }
-            Event::Start(event) if is_name(event.name().as_ref(), b"w:p") => {
-                current_paragraph = Some(Paragraph::default())
-            }
-            Event::End(event) if is_name(event.name().as_ref(), b"w:p") => {
-                if let Some(paragraph) = current_paragraph.take() {
-                    let index = paragraphs.len();
-                    paragraphs.push(paragraph);
-                    if let Some(cell) = current_table_cell.as_mut() {
-                        cell.push(index);
-                    } else {
-                        blocks.push(DocumentBlock::Paragraph(index));
+            Event::End(_) if old_props > 0 => old_props -= 1,
+            Event::End(event) => match event.name().as_ref() {
+                b"mc:Fallback" => fallback = fallback.saturating_sub(1),
+                b"w:pPr" => paragraph_props = paragraph_props.saturating_sub(1),
+                b"w:rPr" => run_props = run_props.saturating_sub(1),
+                b"w:t" => in_text = false,
+                b"w:r" if open_runs.len() > 1 => {
+                    let run = open_runs.pop().expect("length was checked");
+                    let default = ParaProps::default();
+                    let props = open_paragraphs.last().map_or(&default, |p| &p.props);
+                    let style = sheet.run_style(props, &run.props, &mut fonts);
+                    for (paragraph, fragment) in run.fragments {
+                        let fragment = &mut paragraphs[paragraph].fragments[fragment];
+                        fragment.font_size_half_points = run.props.size;
+                        fragment.format = run.props.explicit_format();
+                        fragment.style = style;
                     }
                 }
-            }
-            Event::End(event) if table_depth > 0 && is_name(event.name().as_ref(), b"w:tc") => {
-                if let (Some(row), Some(cell)) =
-                    (current_table_row.as_mut(), current_table_cell.take())
+                b"w:p" => {
+                    if let Some(frame) = open_paragraphs.pop() {
+                        let (alignment, layout, style) = sheet.paragraph_layout(
+                            &frame.props,
+                            &frame.mark,
+                            &mut counters,
+                            &mut fonts,
+                        );
+                        paragraphs[frame.index].alignment = alignment;
+                        paragraphs[frame.index].layout = layout;
+                        contextual[frame.index] = style;
+                    }
+                }
+                b"w:tc" if table_depth == 1 => {
+                    if let (Some(row), Some(cell)) =
+                        (current_table_row.as_mut(), current_table_cell.take())
+                    {
+                        row.cells.push(cell);
+                    }
+                }
+                b"w:tr" if table_depth == 1 => {
+                    if let Some(row) = current_table_row.take() {
+                        table_rows.push(row);
+                    }
+                }
+                b"w:tbl" => {
+                    table_depth = table_depth.saturating_sub(1);
+                    if table_depth == 0 {
+                        blocks.push(DocumentBlock::Table {
+                            rows: std::mem::take(&mut table_rows),
+                            grid_widths: std::mem::take(&mut table_grid_widths),
+                        });
+                    }
+                }
+                _ => {}
+            },
+            event @ (Event::Text(_) | Event::GeneralRef(_)) if in_text => {
+                let value = text_part(&event)
+                    .transpose()
+                    .map_err(DocxError::InvalidDocumentXml)?
+                    .unwrap_or_default();
+                if let Some(fragment) = open_paragraphs
+                    .last()
+                    .and_then(|frame| paragraphs[frame.index].fragments.last_mut())
                 {
-                    row.cells.push(cell);
-                }
-            }
-            Event::End(event) if table_depth > 0 && is_name(event.name().as_ref(), b"w:tr") => {
-                if let Some(row) = current_table_row.take() {
-                    table_rows.push(row);
-                }
-            }
-            Event::End(event) if is_name(event.name().as_ref(), b"w:tbl") => {
-                table_depth = table_depth.saturating_sub(1);
-                if table_depth == 0 {
-                    blocks.push(DocumentBlock::Table {
-                        rows: std::mem::take(&mut table_rows),
-                        grid_widths: std::mem::take(&mut table_grid_widths),
-                    });
-                }
-            }
-            Event::Start(event) if is_name(event.name().as_ref(), b"w:t") => {
-                let paragraph = current_paragraph
-                    .as_mut()
-                    .ok_or_else(|| DocxError::InvalidDocumentXml("w:t outside w:p".into()))?;
-                paragraph.fragments.push(TextFragment {
-                    id: next_id,
-                    text: String::new(),
-                    run_id: current_run_id,
-                    font_size_half_points: current_run_size,
-                    format: current_run_format,
-                });
-                run_fragment_ids.push(next_id);
-                next_id += 1;
-                in_text = true;
-            }
-            Event::End(event) if is_name(event.name().as_ref(), b"w:t") => in_text = false,
-            Event::Text(text) if in_text => {
-                let paragraph = current_paragraph
-                    .as_mut()
-                    .ok_or_else(|| DocxError::InvalidDocumentXml("w:t outside w:p".into()))?;
-                let value = text
-                    .unescape()
-                    .map_err(|error| DocxError::InvalidDocumentXml(error.to_string()))?
-                    .into_owned();
-                if let Some(fragment) = paragraph.fragments.last_mut() {
                     fragment.text.push_str(&value);
                 }
             }
             Event::CData(text) if in_text => {
                 let value = std::str::from_utf8(text.as_ref())
                     .map_err(|error| DocxError::InvalidDocumentXml(error.to_string()))?;
-                if let Some(fragment) = current_paragraph
-                    .as_mut()
-                    .and_then(|paragraph| paragraph.fragments.last_mut())
+                if let Some(fragment) = open_paragraphs
+                    .last()
+                    .and_then(|frame| paragraphs[frame.index].fragments.last_mut())
                 {
                     fragment.text.push_str(value);
                 }
@@ -1230,6 +1509,20 @@ pub fn parse_document_xml(xml: &[u8]) -> Result<DocumentModel, DocxError> {
         }
         buffer.clear();
     }
+    if !open_paragraphs.is_empty() {
+        return Err(DocxError::InvalidDocumentXml("unterminated w:p".into()));
+    }
+    for index in 1..paragraphs.len() {
+        if contextual[index - 1].style == contextual[index].style {
+            if contextual[index - 1].enabled {
+                paragraphs[index - 1].layout.after = 0;
+            }
+            if contextual[index].enabled {
+                paragraphs[index].layout.before = 0;
+            }
+        }
+    }
+    let page = page_size.and_then(|size| document_page(&size, page_margins.as_ref()));
     if paragraphs.is_empty() && next_id == 0 {
         return Err(DocxError::InvalidDocumentXml(
             "no editable paragraphs or text fragments found".into(),
@@ -1263,7 +1556,12 @@ pub fn parse_document_xml(xml: &[u8]) -> Result<DocumentModel, DocxError> {
             }
         }
     }
-    Ok(DocumentModel { paragraphs, blocks })
+    Ok(DocumentModel {
+        paragraphs,
+        blocks,
+        fonts,
+        page,
+    })
 }
 
 pub fn rewrite_text_nodes(
@@ -1276,39 +1574,72 @@ pub fn rewrite_text_nodes(
     let mut writer = Writer::new(Vec::new());
     let mut buffer = Vec::new();
     let mut in_text = false;
-    let mut skip_end = false;
+    let mut paragraph_props = 0usize;
+    // Per open run: fragment boundaries, and whether the text written last ends
+    // with a break (the next w:t would otherwise be read as its continuation).
+    let mut runs = vec![(TextSequence::default(), false)];
     let mut replacement_index = 0;
+    let mut next_replacement = || {
+        let replacement = replacements.get(replacement_index).copied();
+        replacement_index += 1;
+        replacement.ok_or_else(|| {
+            DocxError::InvalidDocumentXml("model contains fewer fragments than XML".into())
+        })
+    };
 
     loop {
         let event = reader.read_event_into(&mut buffer)?;
+        let is_start = matches!(event, Event::Start(_));
         match event {
-            Event::Start(ref start) if is_name(start.name().as_ref(), b"w:t") => {
-                in_text = true;
-                skip_end = true;
-                let replacement = replacements.get(replacement_index).ok_or_else(|| {
-                    DocxError::InvalidDocumentXml("model contains fewer fragments than XML".into())
-                })?;
-                write_text_with_breaks(&mut writer, start, replacement)?;
-                replacement_index += 1;
-            }
-            Event::Empty(ref start) if is_name(start.name().as_ref(), b"w:t") => {
-                let replacement = replacements.get(replacement_index).ok_or_else(|| {
-                    DocxError::InvalidDocumentXml("model contains fewer fragments than XML".into())
-                })?;
-                write_text_with_breaks(&mut writer, start, replacement)?;
-                replacement_index += 1;
-            }
-            Event::End(ref end) if is_name(end.name().as_ref(), b"w:t") => {
-                in_text = false;
-                if skip_end {
-                    skip_end = false;
+            Event::Start(ref start) | Event::Empty(ref start) => {
+                let nested = runs.len() > 1;
+                let (sequence, ends_with_break) = runs.last_mut().expect("sentinel run");
+                let is_text = is_name(start.name().as_ref(), b"w:t");
+                let is_break =
+                    !is_start && nested && paragraph_props == 0 && break_character(start).is_some();
+                if is_text {
+                    in_text = is_start;
+                    if sequence.text() {
+                        if *ends_with_break {
+                            write_text_node(&mut writer, start, "")?;
+                        }
+                        let replacement = next_replacement()?;
+                        write_text_with_breaks(&mut writer, start, replacement, true)?;
+                        *ends_with_break = replacement.ends_with(['\n', '\t']);
+                    }
+                } else if is_break {
+                    if sequence.line_break() {
+                        let replacement = next_replacement()?;
+                        let node = BytesStart::new("w:t");
+                        write_text_with_breaks(&mut writer, &node, replacement, false)?;
+                        *ends_with_break = replacement.ends_with(['\n', '\t']);
+                    }
                 } else {
+                    if paragraph_props == 0 {
+                        *sequence = TextSequence::Closed;
+                        *ends_with_break = false;
+                    }
+                    if is_start && is_name(start.name().as_ref(), b"w:pPr") {
+                        paragraph_props += 1;
+                    } else if is_start && is_name(start.name().as_ref(), b"w:r") {
+                        runs.push((TextSequence::default(), false));
+                    }
                     writer.write_event(event)?;
                 }
             }
-            Event::Empty(ref start)
-                if is_name(start.name().as_ref(), b"w:br") && !is_page_break(start) => {}
-            Event::Text(_) | Event::CData(_) if in_text => {}
+            Event::End(ref end) => {
+                if is_name(end.name().as_ref(), b"w:t") {
+                    in_text = false;
+                } else {
+                    if is_name(end.name().as_ref(), b"w:pPr") {
+                        paragraph_props = paragraph_props.saturating_sub(1);
+                    } else if is_name(end.name().as_ref(), b"w:r") && runs.len() > 1 {
+                        runs.pop();
+                    }
+                    writer.write_event(event)?;
+                }
+            }
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) if in_text => {}
             Event::Eof => break,
             other => writer.write_event(other)?,
         }
@@ -1322,26 +1653,38 @@ pub fn rewrite_text_nodes(
     Ok(writer.into_inner())
 }
 
+fn write_text_node(
+    writer: &mut Writer<Vec<u8>>,
+    start: &BytesStart<'_>,
+    text: &str,
+) -> Result<(), DocxError> {
+    writer.write_event(Event::Start(text_node_start(start, text)?))?;
+    writer.write_event(Event::Text(BytesText::new(text)))?;
+    writer.write_event(Event::End(BytesEnd::new("w:t")))?;
+    Ok(())
+}
+
 fn write_text_with_breaks(
     writer: &mut Writer<Vec<u8>>,
     start: &BytesStart<'_>,
     replacement: &str,
+    keep_leading_node: bool,
 ) -> Result<(), DocxError> {
-    let mut parts = replacement.split('\n').peekable();
-    let first = parts.next().unwrap_or_default();
-    let node = text_node_start(start, first)?;
-    writer.write_event(Event::Start(node))?;
-    writer.write_event(Event::Text(BytesText::new(first)))?;
-    writer.write_event(Event::End(BytesStart::new("w:t").to_end()))?;
-    for part in parts {
-        writer.write_event(Event::Empty(BytesStart::new("w:br")))?;
-        if part.is_empty() {
-            continue;
+    let first_end = replacement.find(['\n', '\t']).unwrap_or(replacement.len());
+    let (first, mut rest) = replacement.split_at(first_end);
+    // An emptied fragment still needs one node to keep its identity.
+    if keep_leading_node || !first.is_empty() || rest.is_empty() {
+        write_text_node(writer, start, first)?;
+    }
+    while let Some(character) = rest.chars().next() {
+        let element = if character == '\t' { "w:tab" } else { "w:br" };
+        writer.write_event(Event::Empty(BytesStart::new(element)))?;
+        rest = &rest[1..];
+        let end = rest.find(['\n', '\t']).unwrap_or(rest.len());
+        if end > 0 {
+            write_text_node(writer, start, &rest[..end])?;
         }
-        let node = text_node_start(start, part)?;
-        writer.write_event(Event::Start(node))?;
-        writer.write_event(Event::Text(BytesText::new(part)))?;
-        writer.write_event(Event::End(BytesStart::new("w:t").to_end()))?;
+        rest = &rest[end..];
     }
     Ok(())
 }
@@ -1373,307 +1716,232 @@ pub fn rewrite_document_xml(
     model: &DocumentModel,
 ) -> Result<Vec<u8>, DocxError> {
     let text_xml = rewrite_text_nodes(original_xml, model)?;
-    let original_model = parse_document_xml(original_xml)?;
-    let sized_xml = rewrite_run_font_sizes(&text_xml, model, &original_model)?;
-    rewrite_run_formats(&sized_xml, model, &original_model)
+    let edits = run_edits(model, &parse_document_xml(original_xml)?)?;
+    if edits.is_empty() {
+        return Ok(text_xml);
+    }
+    rewrite_run_properties(&text_xml, &edits)
 }
 
-fn rewrite_run_formats(
-    xml: &[u8],
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct RunEdit {
+    size: Option<u16>,
+    format: Option<RunFormat>,
+}
+
+/// Collect changed runs, refusing two different values within one run.
+fn run_edits(
     model: &DocumentModel,
-    original_model: &DocumentModel,
-) -> Result<Vec<u8>, DocxError> {
-    let originals: HashMap<usize, RunFormat> = original_model
+    original: &DocumentModel,
+) -> Result<HashMap<usize, RunEdit>, DocxError> {
+    let originals: HashMap<usize, (Option<u16>, RunFormat)> = original
         .paragraphs
         .iter()
         .flat_map(|p| &p.fragments)
-        .map(|fragment| (fragment.run_id, fragment.format))
+        .map(|f| (f.run_id, (f.font_size_half_points, f.format)))
         .collect();
-    let mut targets: HashMap<usize, RunFormat> = HashMap::new();
+    let mut edits: HashMap<usize, RunEdit> = HashMap::new();
     for fragment in model.paragraphs.iter().flat_map(|p| &p.fragments) {
-        if originals.get(&fragment.run_id).copied().unwrap_or_default() != fragment.format {
-            if let Some(previous) = targets.insert(fragment.run_id, fragment.format) {
-                if previous != fragment.format {
-                    return Err(DocxError::UnsafeSave(
-                        "conflicting formatting within one run".into(),
-                    ));
-                }
-            }
+        let (old_size, old_format) = originals.get(&fragment.run_id).copied().unwrap_or_default();
+        let size = fragment
+            .font_size_half_points
+            .filter(|size| Some(*size) != old_size);
+        if size.is_some_and(|size| !(12..=144).contains(&size)) {
+            return Err(DocxError::UnsafeSave("font size must be 6–72 pt".into()));
+        }
+        let edit = RunEdit {
+            size,
+            format: (fragment.format != old_format).then_some(fragment.format),
+        };
+        if edits
+            .insert(fragment.run_id, edit)
+            .is_some_and(|previous| previous != edit)
+        {
+            return Err(DocxError::UnsafeSave(
+                "conflicting formatting within one run".into(),
+            ));
         }
     }
-    if targets.is_empty() {
-        return Ok(xml.to_vec());
+    edits.retain(|_, edit| *edit != RunEdit::default());
+    Ok(edits)
+}
+
+const FORMAT_ELEMENTS: [&str; 4] = ["w:b", "w:i", "w:u", "w:strike"];
+
+impl RunFormat {
+    fn values(self) -> [bool; 4] {
+        [self.bold, self.italic, self.underline, self.strike]
     }
+}
+
+/// Properties of the run being edited, open until its `w:rPr` ends.
+struct OpenRunProperties {
+    edit: RunEdit,
+    /// Format elements already copied because they hold the wanted value.
+    kept: [bool; 4],
+    /// Format elements dropped because they hold the opposite value.
+    dropped: [bool; 4],
+    written: bool,
+}
+
+impl OpenRunProperties {
+    fn new(edit: RunEdit) -> Self {
+        Self {
+            edit,
+            kept: [false; 4],
+            dropped: [false; 4],
+            written: false,
+        }
+    }
+
+    fn finish(&mut self, writer: &mut Writer<Vec<u8>>) -> Result<(), DocxError> {
+        if std::mem::replace(&mut self.written, true) {
+            return Ok(());
+        }
+        if let Some(format) = self.edit.format {
+            for (index, enabled) in format.values().into_iter().enumerate() {
+                if self.kept[index] || !(enabled || self.dropped[index]) {
+                    continue;
+                }
+                let name = FORMAT_ELEMENTS[index];
+                let mut element = BytesStart::new(name);
+                match (name, enabled) {
+                    ("w:u", true) => element.push_attribute(("w:val", "single")),
+                    ("w:u", false) => element.push_attribute(("w:val", "none")),
+                    // An explicit "off" also wins over a bold paragraph style.
+                    (_, false) => element.push_attribute(("w:val", "0")),
+                    (_, true) => {}
+                }
+                writer.write_event(Event::Empty(element))?;
+            }
+        }
+        if let Some(size) = self.edit.size {
+            let mut element = BytesStart::new("w:sz");
+            element.push_attribute(("w:val", size.to_string().as_str()));
+            writer.write_event(Event::Empty(element))?;
+        }
+        Ok(())
+    }
+}
+
+fn rewrite_run_properties(
+    xml: &[u8],
+    edits: &HashMap<usize, RunEdit>,
+) -> Result<Vec<u8>, DocxError> {
     let mut reader = Reader::from_reader(Cursor::new(xml));
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::new());
     let mut buf = Vec::new();
     let mut run_index = 0usize;
-    loop {
-        match reader.read_event_into(&mut buf)? {
-            Event::Start(ref start) if is_name(start.name().as_ref(), b"w:r") => {
-                let target = targets.get(&run_index).copied();
-                run_index += 1;
-                writer.write_event(Event::Start(start.to_owned()))?;
-                if let Some(format) = target {
-                    let mut contents = Vec::new();
-                    let mut depth = 1usize;
-                    loop {
-                        let item = reader.read_event_into(&mut buf)?.into_owned();
-                        match &item {
-                            Event::Start(e) if is_name(e.name().as_ref(), b"w:r") => depth += 1,
-                            Event::End(e) if is_name(e.name().as_ref(), b"w:r") => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    break;
-                                }
-                            }
-                            Event::Eof => {
-                                return Err(DocxError::InvalidDocumentXml(
-                                    "unterminated w:r".into(),
-                                ))
-                            }
-                            _ => {}
-                        }
-                        contents.push(item);
-                        buf.clear();
-                    }
-                    write_formatted_run(&mut writer, contents, format)?;
-                    writer.write_event(Event::End(quick_xml::events::BytesEnd::new("w:r")))?;
-                }
-            }
-            Event::Eof => break,
-            other => writer.write_event(other)?,
-        }
-        buf.clear();
-    }
-    Ok(writer.into_inner())
-}
-
-fn write_formatted_run(
-    writer: &mut Writer<Vec<u8>>,
-    events: Vec<Event<'static>>,
-    format: RunFormat,
-) -> Result<(), DocxError> {
-    let mut has_rpr = false;
-    let mut inside_rpr = false;
-    for event in &events {
-        if let Event::Start(e) | Event::Empty(e) = event {
-            if is_name(e.name().as_ref(), b"w:rPr") {
-                has_rpr = true;
-            }
-        }
-    }
-    if !has_rpr {
-        writer.write_event(Event::Start(BytesStart::new("w:rPr")))?;
-        write_run_format_tags(writer, format)?;
-        writer.write_event(Event::End(quick_xml::events::BytesEnd::new("w:rPr")))?;
-    }
-    for event in events {
-        match event {
-            Event::Start(ref e) if is_name(e.name().as_ref(), b"w:rPr") => {
-                inside_rpr = true;
-                writer.write_event(event)?;
-            }
-            Event::End(ref e) if inside_rpr && is_name(e.name().as_ref(), b"w:rPr") => {
-                write_run_format_tags(writer, format)?;
-                inside_rpr = false;
-                writer.write_event(event)?;
-            }
-            Event::Start(ref e)
-                if inside_rpr
-                    && (is_name(e.name().as_ref(), b"w:b")
-                        || is_name(e.name().as_ref(), b"w:i")
-                        || is_name(e.name().as_ref(), b"w:u")
-                        || is_name(e.name().as_ref(), b"w:strike")) =>
-            {
-                // Drop an old formatting element; it is re-emitted below.
-                let _ = e;
-            }
-            Event::Empty(ref e)
-                if inside_rpr
-                    && (is_name(e.name().as_ref(), b"w:b")
-                        || is_name(e.name().as_ref(), b"w:i")
-                        || is_name(e.name().as_ref(), b"w:u")
-                        || is_name(e.name().as_ref(), b"w:strike")) => {}
-            Event::End(ref e)
-                if is_name(e.name().as_ref(), b"w:b")
-                    || is_name(e.name().as_ref(), b"w:i")
-                    || is_name(e.name().as_ref(), b"w:u")
-                    || is_name(e.name().as_ref(), b"w:strike") => {}
-            Event::Empty(ref e) if is_name(e.name().as_ref(), b"w:rPr") => {
-                writer.write_event(Event::Start(BytesStart::new("w:rPr")))?;
-                write_run_format_tags(writer, format)?;
-                writer.write_event(Event::End(quick_xml::events::BytesEnd::new("w:rPr")))?;
-            }
-            other => writer.write_event(other)?,
-        }
-    }
-    Ok(())
-}
-
-fn write_run_format_tags(writer: &mut Writer<Vec<u8>>, format: RunFormat) -> Result<(), DocxError> {
-    if format.bold {
-        writer.write_event(Event::Empty(BytesStart::new("w:b")))?;
-    }
-    if format.italic {
-        writer.write_event(Event::Empty(BytesStart::new("w:i")))?;
-    }
-    if format.underline {
-        let mut underline = BytesStart::new("w:u");
-        underline.push_attribute(("w:val", "single"));
-        writer.write_event(Event::Empty(underline))?;
-    }
-    if format.strike {
-        writer.write_event(Event::Empty(BytesStart::new("w:strike")))?;
-    }
-    Ok(())
-}
-
-fn rewrite_run_font_sizes(
-    xml: &[u8],
-    model: &DocumentModel,
-    original_model: &DocumentModel,
-) -> Result<Vec<u8>, DocxError> {
-    let mut target_sizes = std::collections::HashMap::new();
-    let originals: std::collections::HashMap<usize, Option<u16>> = original_model
-        .paragraphs
-        .iter()
-        .flat_map(|p| &p.fragments)
-        .map(|fragment| (fragment.run_id, fragment.font_size_half_points))
-        .collect();
-    for fragment in model.paragraphs.iter().flat_map(|p| &p.fragments) {
-        if let Some(size) = fragment.font_size_half_points {
-            if originals.get(&fragment.run_id) == Some(&Some(size)) {
-                continue;
-            }
-            if !(12..=144).contains(&size) {
-                return Err(DocxError::UnsafeSave("font size must be 6–72 pt".into()));
-            }
-            if let Some(previous) = target_sizes.insert(fragment.run_id, size) {
-                if previous != size {
-                    return Err(DocxError::UnsafeSave(
-                        "conflicting font sizes within one run".into(),
-                    ));
-                }
-            }
-        }
-    }
-    let mut reader = Reader::from_reader(Cursor::new(xml));
-    reader.config_mut().trim_text(false);
-    let mut writer = Writer::new(Vec::new());
-    let mut buf = Vec::new();
-    let mut run_index = 0usize;
+    // A run was opened and its first child has not been seen yet.
+    let mut pending: Option<RunEdit> = None;
+    let mut open: Option<OpenRunProperties> = None;
+    let mut old_props = 0usize;
     loop {
         let event = reader.read_event_into(&mut buf)?;
-        match event {
-            Event::Start(ref start) if is_name(start.name().as_ref(), b"w:r") => {
-                let target = target_sizes.get(&run_index).copied();
-                run_index += 1;
-                writer.write_event(event)?;
-                if let Some(size) = target {
-                    // Collect all contents until the run's closing tag; OOXML runs do not nest.
-                    let mut contents = Vec::new();
-                    let mut depth = 1usize;
-                    loop {
-                        let item = reader.read_event_into(&mut buf)?.into_owned();
-                        match &item {
-                            Event::Start(e) if is_name(e.name().as_ref(), b"w:r") => depth += 1,
-                            Event::End(e) if is_name(e.name().as_ref(), b"w:r") => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    break;
-                                }
-                            }
-                            Event::Eof => {
-                                return Err(DocxError::InvalidDocumentXml(
-                                    "unterminated w:r".into(),
-                                ))
-                            }
-                            _ => {}
-                        }
-                        contents.push(item);
+        if let Some(edit) = pending {
+            match &event {
+                Event::Text(_) | Event::Comment(_) => {
+                    writer.write_event(event)?;
+                    buf.clear();
+                    continue;
+                }
+                Event::Start(e) if is_name(e.name().as_ref(), b"w:rPr") => {
+                    writer.write_event(event)?;
+                    open = Some(OpenRunProperties::new(edit));
+                    pending = None;
+                    buf.clear();
+                    continue;
+                }
+                other => {
+                    pending = None;
+                    writer.write_event(Event::Start(BytesStart::new("w:rPr")))?;
+                    OpenRunProperties::new(edit).finish(&mut writer)?;
+                    writer.write_event(Event::End(BytesEnd::new("w:rPr")))?;
+                    if matches!(other, Event::Empty(e) if is_name(e.name().as_ref(), b"w:rPr")) {
                         buf.clear();
+                        continue;
                     }
-                    write_sized_run(&mut writer, contents, size)?;
-                    writer.write_event(Event::End(quick_xml::events::BytesEnd::new("w:r")))?;
                 }
             }
+        }
+        if let Some(props) = open.as_mut() {
+            if old_props > 0 {
+                match &event {
+                    Event::Start(_) => old_props += 1,
+                    Event::End(_) => old_props -= 1,
+                    Event::Eof => {
+                        return Err(DocxError::InvalidDocumentXml("unterminated w:rPr".into()))
+                    }
+                    _ => {}
+                }
+                writer.write_event(event)?;
+                buf.clear();
+                continue;
+            }
+            let is_start = matches!(event, Event::Start(_));
+            let keep = match &event {
+                Event::Start(e) | Event::Empty(e) => {
+                    let element = e.name();
+                    let format_index = FORMAT_ELEMENTS
+                        .iter()
+                        .position(|name| name.as_bytes() == element.as_ref());
+                    if let (Some(index), Some(format)) = (format_index, props.edit.format) {
+                        // Keep e.g. a dotted underline when only bold changed.
+                        let keep = !is_start && flag(e) == format.values()[index];
+                        if keep {
+                            props.kept[index] = true;
+                        } else {
+                            props.dropped[index] = true;
+                        }
+                        keep
+                    } else if element.as_ref() == b"w:rPrChange" {
+                        // Must stay the last child of w:rPr.
+                        props.finish(&mut writer)?;
+                        old_props = usize::from(is_start);
+                        true
+                    } else {
+                        !(props.edit.size.is_some() && element.as_ref() == b"w:sz")
+                    }
+                }
+                Event::End(e) if is_name(e.name().as_ref(), b"w:rPr") => {
+                    props.finish(&mut writer)?;
+                    open = None;
+                    true
+                }
+                Event::End(e) => {
+                    let element = e.name();
+                    let edited = (props.edit.format.is_some()
+                        && FORMAT_ELEMENTS
+                            .iter()
+                            .any(|name| name.as_bytes() == element.as_ref()))
+                        || (props.edit.size.is_some() && element.as_ref() == b"w:sz");
+                    !edited
+                }
+                Event::Eof => {
+                    return Err(DocxError::InvalidDocumentXml("unterminated w:rPr".into()))
+                }
+                _ => true,
+            };
+            if keep {
+                writer.write_event(event)?;
+            }
+            buf.clear();
+            continue;
+        }
+        match event {
             Event::Eof => break,
-            other => writer.write_event(other)?,
+            event => {
+                if matches!(&event, Event::Start(e) if is_name(e.name().as_ref(), b"w:r")) {
+                    pending = edits.get(&run_index).copied();
+                    run_index += 1;
+                }
+                writer.write_event(event)?;
+            }
         }
         buf.clear();
     }
     Ok(writer.into_inner())
-}
-
-fn write_sized_run(
-    writer: &mut Writer<Vec<u8>>,
-    events: Vec<Event<'static>>,
-    size: u16,
-) -> Result<(), DocxError> {
-    let mut has_rpr = false;
-    let mut inside_rpr = false;
-    let mut has_sz = false;
-    let value = size.to_string();
-    for event in events.iter() {
-        match event {
-            Event::Start(e) if is_name(e.name().as_ref(), b"w:rPr") => has_rpr = true,
-            Event::Empty(e) if is_name(e.name().as_ref(), b"w:rPr") => has_rpr = true,
-            _ => {}
-        }
-    }
-    if !has_rpr {
-        writer.write_event(Event::Start(BytesStart::new("w:rPr")))?;
-        let mut sz = BytesStart::new("w:sz");
-        sz.push_attribute(("w:val", value.as_str()));
-        writer.write_event(Event::Empty(sz))?;
-        writer.write_event(Event::End(quick_xml::events::BytesEnd::new("w:rPr")))?;
-    }
-    for event in events {
-        match event {
-            Event::Start(ref e) if is_name(e.name().as_ref(), b"w:rPr") => {
-                inside_rpr = true;
-                has_sz = false;
-                writer.write_event(event)?;
-            }
-            Event::Empty(ref e) if is_name(e.name().as_ref(), b"w:rPr") => {
-                writer.write_event(Event::Start(BytesStart::new("w:rPr")))?;
-                let mut sz = BytesStart::new("w:sz");
-                sz.push_attribute(("w:val", value.as_str()));
-                writer.write_event(Event::Empty(sz))?;
-                writer.write_event(Event::End(quick_xml::events::BytesEnd::new("w:rPr")))?;
-            }
-            Event::Empty(ref e) if inside_rpr && is_name(e.name().as_ref(), b"w:sz") => {
-                let mut updated = e.to_owned();
-                updated.clear_attributes();
-                for a in e.attributes().flatten() {
-                    if a.key.as_ref() != b"w:val" {
-                        updated.push_attribute((a.key.as_ref(), a.value.as_ref()));
-                    }
-                }
-                updated.push_attribute(("w:val", value.as_str()));
-                writer.write_event(Event::Empty(updated))?;
-                has_sz = true;
-            }
-            Event::Start(ref e) if inside_rpr && is_name(e.name().as_ref(), b"w:sz") => {
-                return Err(DocxError::UnsafeSave(
-                    "non-empty w:sz element is unsupported".into(),
-                ));
-            }
-            Event::End(ref e) if is_name(e.name().as_ref(), b"w:rPr") => {
-                if !has_sz {
-                    let mut sz = BytesStart::new("w:sz");
-                    sz.push_attribute(("w:val", value.as_str()));
-                    writer.write_event(Event::Empty(sz))?;
-                }
-                inside_rpr = false;
-                writer.write_event(event)?;
-            }
-            other => writer.write_event(other)?,
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2214,5 +2482,235 @@ mod tests {
         assert!(!text.contains("<w:b/>"));
         assert!(text.contains("<w:i/>"));
         assert!(text.contains("<w:strike/>"));
+    }
+
+    fn body(content: &str) -> String {
+        format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>{content}</w:body></w:document>"#
+        )
+    }
+
+    fn package_with(content: &str, parts: &[(&str, &[u8])]) -> (tempfile::TempDir, DocxPackage) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("source.docx");
+        fixture_with_parts(&path, body(content).as_bytes(), parts);
+        let package = DocxPackage::open(&path).unwrap();
+        (folder, package)
+    }
+
+    #[test]
+    fn official_letter_formatting_is_resolved_from_styles_and_strict_names() {
+        let styles = br#"<w:styles><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:styleId="Normal" w:default="1"><w:pPr><w:spacing w:before="0" w:after="40"/><w:jc w:val="start"/></w:pPr><w:rPr><w:sz w:val="20"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:basedOn w:val="Normal"/><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style><w:style w:type="character" w:styleId="Hyperlink"><w:rPr><w:color w:val="0000FF"/><w:u w:val="single"/></w:rPr></w:style></w:styles>"#;
+        let (_folder, package) = package_with(
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:spacing w:lineRule="atLeast" w:line="0"/><w:ind w:firstLine="227"/><w:jc w:val="both"/><w:rPr><w:b/></w:rPr></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Text</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading1"/><w:ind w:start="100" w:end="50"/><w:jc w:val="end"/></w:pPr><w:r><w:t>Head</w:t></w:r></w:p><w:p><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:color w:val="000000"/><w:u w:val="none"/></w:rPr><w:t>Link</w:t></w:r></w:p><w:p/><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:left="567" w:right="567" w:top="567" w:bottom="777"/></w:sectPr>"#,
+            &[("word/styles.xml", styles)],
+        );
+        let model = &package.model;
+        let [text, head, link, empty] = model.paragraphs.as_slice() else {
+            panic!("a self-closed empty paragraph is still a line");
+        };
+        assert_eq!(text.alignment, ParagraphAlignment::Justify);
+        assert_eq!((text.layout.first_line, text.layout.after), (227, 40));
+        assert_eq!(
+            (text.layout.line, text.layout.line_rule),
+            (0, LineRule::AtLeast)
+        );
+        assert_eq!(text.fragments[0].size_half_points(), Some(24));
+        assert!(!text.fragments[0].visible_format().bold);
+        let font = text.fragments[0].style.font.unwrap();
+        assert_eq!(model.fonts[usize::from(font)], "Times New Roman");
+        assert_eq!(head.alignment, ParagraphAlignment::Right);
+        assert_eq!((head.layout.left, head.layout.right), (100, 50));
+        assert_eq!(head.fragments[0].font_size_half_points, None);
+        assert_eq!(head.fragments[0].size_half_points(), Some(32));
+        assert!(head.fragments[0].visible_format().bold);
+        assert!(
+            !head.fragments[0].format.bold,
+            "Save must not see it as an edit"
+        );
+        assert!(!link.fragments[0].visible_format().underline);
+        assert_eq!(link.fragments[0].style.color, Some([0, 0, 0]));
+        assert!(empty.fragments.is_empty());
+        let page = model.page.unwrap();
+        assert_eq!((page.left, page.bottom, page.landscape), (567, 777, false));
+    }
+
+    #[test]
+    fn typing_line_breaks_and_tabs_can_be_saved_repeatedly() {
+        let (_folder, mut package) = package_with(
+            "<w:p><w:r><w:t>One</w:t><w:t>Two</w:t></w:r><w:r><w:t>Three</w:t></w:r></w:p>",
+            &[],
+        );
+        let path = package.source_path().to_path_buf();
+        for (index, text) in ["One\n", "\n\tTwo\n", ""].into_iter().enumerate() {
+            package.model.fragment_mut(index).unwrap().text = text.into();
+            let expected = package.model.clone();
+            package.save(&path).unwrap();
+            assert!(package.model.same_content(&expected), "{:?}", package.model);
+        }
+        // An undo snapshot taken before Save still fits the saved document.
+        package.model.fragment_mut(1).unwrap().text = "Two".into();
+        package.save(&path).unwrap();
+        assert_eq!(package.model.paragraphs[0].text(), "One\nTwo");
+    }
+
+    #[test]
+    fn breaks_and_tabs_before_the_first_text_are_shown_and_saved() {
+        let (_folder, mut package) = package_with(
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="clear" w:pos="720"/><w:tab w:val="left" w:pos="4511"/></w:tabs></w:pPr><w:r><w:br/><w:t>A</w:t><w:tab/><w:t>B</w:t></w:r><w:r><w:tab/></w:r><w:r><w:br w:type="column"/><w:t>C</w:t></w:r></w:p>"#,
+            &[],
+        );
+        assert_eq!(package.model.paragraphs[0].text(), "\nA\tB\tC");
+        assert_eq!(package.model.paragraphs[0].layout.tabs, [4511]);
+        let path = package.source_path().to_path_buf();
+        package.model.fragment_mut(2).unwrap().text = "D".into();
+        package.save(&path).unwrap();
+        assert_eq!(package.model.paragraphs[0].text(), "\nA\tB\tD");
+        let xml = String::from_utf8(package.original_document_xml.clone()).unwrap();
+        assert!(xml.contains(r#"<w:br w:type="column"/>"#));
+        assert!(xml.contains(r#"<w:tab w:val="left" w:pos="4511"/>"#));
+        assert_eq!(xml.matches("<w:tab/>").count(), 2);
+    }
+
+    #[test]
+    fn text_boxes_open_once_and_survive_formatting_edits() {
+        let inner = "<w:txbxContent><w:p><w:r><w:t>Box</w:t></w:r></w:p></w:txbxContent>";
+        let (_folder, mut package) = package_with(
+            &format!("<w:p><w:r><w:t>Before</w:t><mc:AlternateContent><mc:Choice>{inner}</mc:Choice><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent><w:t>After</w:t></w:r></w:p><w:p><w:r><w:t>Next</w:t></w:r></w:p>"),
+            &[],
+        );
+        assert_eq!(package.model.paragraphs[0].text(), "BeforeAfter");
+        let shown: Vec<_> = package
+            .model
+            .blocks
+            .iter()
+            .map(|block| match block {
+                DocumentBlock::Paragraph(index) => package.model.paragraphs[*index].text(),
+                DocumentBlock::Table { .. } => unreachable!(),
+            })
+            .collect();
+        assert_eq!(shown, ["BeforeAfter", "Box", "Next"]);
+        let bold = RunFormat {
+            bold: true,
+            ..Default::default()
+        };
+        for text in ["Before", "Next"] {
+            let id = package
+                .model
+                .paragraphs
+                .iter()
+                .flat_map(|p| &p.fragments)
+                .find(|f| f.text == text)
+                .unwrap()
+                .id;
+            assert!(package.model.set_run_format(id, bold));
+        }
+        let path = package.source_path().to_path_buf();
+        package.save(&path).unwrap();
+        let formats: Vec<_> = package
+            .model
+            .paragraphs
+            .iter()
+            .flat_map(|p| &p.fragments)
+            .map(|f| (f.text.as_str(), f.format.bold))
+            .collect();
+        assert_eq!(
+            formats,
+            [
+                ("Before", true),
+                ("After", true),
+                ("Box", false),
+                ("Box", false),
+                ("Next", true)
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_tables_do_not_destroy_the_outer_row() {
+        let xml = body("<w:tbl><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc><w:tc><w:p><w:r><w:t>C</w:t></w:r></w:p></w:tc></w:tr></w:tbl>");
+        let model = parse_document_xml(xml.as_bytes()).unwrap();
+        assert_eq!(
+            model.blocks,
+            [DocumentBlock::Table {
+                rows: vec![TableRow {
+                    cells: vec![vec![0, 1, 2], vec![3]]
+                }],
+                grid_widths: vec![],
+            }]
+        );
+    }
+
+    #[test]
+    fn format_edits_keep_unrelated_run_properties() {
+        let xml = body(
+            r#"<w:p><w:r><w:rPr><w:b w:val="0"/><w:u w:val="dotted"/><w:rPrChange><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>X</w:t></w:r></w:p>"#,
+        );
+        let mut model = parse_document_xml(xml.as_bytes()).unwrap();
+        let mut format = model.paragraphs[0].fragments[0].format;
+        assert!(!format.italic, "tracked old formatting is not current");
+        format.strike = true;
+        assert!(model.set_run_format(0, format));
+        let output = rewrite_document_xml(xml.as_bytes(), &model).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(r#"<w:rPr><w:b w:val="0"/><w:u w:val="dotted"/><w:strike/><w:rPrChange><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr>"#), "{output}");
+        // Switching off bold must hold even where the style is bold.
+        let xml = body("<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>X</w:t></w:r></w:p>");
+        let mut model = parse_document_xml(xml.as_bytes()).unwrap();
+        assert!(model.set_run_format(0, RunFormat::default()));
+        let output = rewrite_document_xml(xml.as_bytes(), &model).unwrap();
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains(r#"<w:b w:val="0"/>"#));
+    }
+
+    #[test]
+    fn paragraph_edits_stay_in_the_run_they_touch() {
+        let xml = body("<w:p><w:r><w:t>Один </w:t></w:r><w:r><w:t>два</w:t></w:r><w:r><w:t> три</w:t></w:r></w:p>");
+        let original = parse_document_xml(xml.as_bytes()).unwrap().paragraphs[0].clone();
+        let edited = |text: &str| {
+            let mut paragraph = original.clone();
+            paragraph.set_text(text);
+            assert_eq!(paragraph.fragments.len(), 3);
+            paragraph
+                .fragments
+                .into_iter()
+                .map(|f| f.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(edited("Один дваX три"), ["Один ", "дваX", " три"]);
+        assert_eq!(edited("XОдин два три"), ["XОдин ", "два", " три"]);
+        assert_eq!(edited("Один два три!"), ["Один ", "два", " три!"]);
+        assert_eq!(edited("ОдZри"), ["ОдZ", "", "ри"]);
+        assert_eq!(edited(""), ["", "", ""]);
+        assert_eq!(edited("Один два\u{b} три"), ["Один ", "два", " три"]);
+    }
+
+    #[test]
+    fn xml_entities_survive_reading_editing_and_saving() {
+        let source =
+            "A &amp; B &lt;c&gt; &quot;d&quot; &apos;&#1071;&#x416; <![CDATA[<x> & y]]>&amp;amp;";
+        let decoded = "A & B <c> \"d\" 'ЯЖ <x> & y&amp;";
+        let (_folder, mut package) = package_with(
+            &format!(
+                r#"<w:p><w:r><w:t>{source}</w:t></w:r><w:r><w:instrText>IF 1 &lt; 2 &amp; 3</w:instrText></w:r><w:r><w:t>&amp;</w:t></w:r></w:p>"#
+            ),
+            &[],
+        );
+        assert_eq!(package.model.fragment(0).unwrap().text, decoded);
+        assert_eq!(package.model.fragment(1).unwrap().text, "&");
+        let path = package.source_path().to_path_buf();
+        // Repeated saves must neither drop, double nor re-escape entities.
+        for _ in 0..3 {
+            package.save(&path).unwrap();
+            assert_eq!(package.model.paragraphs[0].text(), format!("{decoded}&"));
+        }
+        package.model.fragment_mut(1).unwrap().text = "<&>\n&lt;".into();
+        package.save(&path).unwrap();
+        assert_eq!(package.model.fragment(1).unwrap().text, "<&>\n&lt;");
+        let xml = String::from_utf8(package.original_document_xml.clone()).unwrap();
+        assert!(xml.contains("<w:instrText>IF 1 &lt; 2 &amp; 3</w:instrText>"));
+        let unknown = body("<w:p><w:r><w:t>&unknown;</w:t></w:r></w:p>");
+        assert!(parse_document_xml(unknown.as_bytes()).is_err());
     }
 }

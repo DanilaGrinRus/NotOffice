@@ -75,7 +75,7 @@ fn imported_doc_edits_and_font_size_roundtrip_without_overwriting_or_copying_mac
     let mut archive = zip::ZipArchive::new(File::open(&output).unwrap()).unwrap();
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).unwrap();
-        assert!(!entry.name().to_lowercase().contains("macro"));
+        assert!(!entry.name().unwrap().to_lowercase().contains("macro"));
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("DO NOT COPY"));

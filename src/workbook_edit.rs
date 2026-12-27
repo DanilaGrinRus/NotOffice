@@ -523,7 +523,7 @@ mod tests {
         use std::io::Read;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).unwrap();
-            assert!(!entry.name().contains("vba"));
+            assert!(!entry.name().unwrap().contains("vba"));
             let mut xml = String::new();
             entry.read_to_string(&mut xml).unwrap();
             assert!(!xml.contains("<f>"));

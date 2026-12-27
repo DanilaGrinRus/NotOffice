@@ -25,7 +25,7 @@ foreach ($line in $raw) {
         $previousWasBreak = $true
         continue
     }
-    if ($fields[0] -eq 'S' -and $fields.Length -eq 5) {
+    if ($fields[0] -eq 'S' -and $fields.Length -in @(5, 9)) {
         if ($seenSettings) { throw 'Duplicate print settings record' }
         $seenSettings = $true
         $landscape = ($fields[1] -eq 'L')
@@ -36,6 +36,18 @@ foreach ($line in $raw) {
         if ($imageScale -notin @('original','fit','percent')) { throw 'Invalid print image scale mode' }
         if ($fields[4] -notin @('0','1')) { throw 'Invalid page number setting' }
         $showPageNumbers = ($fields[4] -eq '1')
+        $marginsMm = @($marginMm, $marginMm, $marginMm, $marginMm)
+        if ($fields.Length -eq 9) {
+            # Left, right, top, bottom margins stored in the document itself.
+            $marginsMm = @($fields[5..8] | ForEach-Object { [double]::Parse($_, [Globalization.CultureInfo]::InvariantCulture) })
+            foreach ($value in $marginsMm) {
+                if ([double]::IsNaN($value) -or $value -lt 5 -or $value -gt 80) { throw 'Invalid document margins' }
+            }
+        }
+    } elseif ($fields[0] -eq 'F' -and $fields.Length -eq 2) {
+        $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($fields[1]))
+        $script:blocks.Add([pscustomobject]@{Type='F'; Paragraph=($json | ConvertFrom-Json)})
+        $previousWasBreak = $false
     } elseif ($fields[0] -eq 'T' -and $fields.Length -eq 2) {
         $value = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($fields[1]))
         foreach ($paragraph in [regex]::Split($value.Replace("`t", '    '), "\r\n|\n|\r")) {
@@ -90,8 +102,8 @@ $document.DocumentName = 'LiteOffice document (approximate layout)'
 $document.DefaultPageSettings.PaperSize = [Drawing.Printing.PaperSize]::new('A4',827,1169)
 $document.DefaultPageSettings.Landscape = $landscape
 # Printer units are hundredths of an inch, not millimetres.
-$marginPrinter = [int][math]::Round($marginMm * 100.0 / 25.4)
-$document.DefaultPageSettings.Margins = [Drawing.Printing.Margins]::new($marginPrinter,$marginPrinter,$marginPrinter,$marginPrinter)
+$marginLeft, $marginRight, $marginTop, $marginBottom = @($marginsMm | ForEach-Object { [int][math]::Round($_ * 100.0 / 25.4) })
+$document.DefaultPageSettings.Margins = [Drawing.Printing.Margins]::new($marginLeft,$marginRight,$marginTop,$marginBottom)
 # One width set per table, measured from every row of that table. Measuring each
 # row on its own made the vertical borders jump from row to row, which read as a
 # broken table in the print preview.
@@ -129,11 +141,172 @@ function Measure-TableWidths($graphics, [int]$start) {
     return $widths
 }
 
+# Formatted paragraphs. Lengths in the manifest are points; the page is drawn in
+# hundredths of an inch.
+$script:unit = 100.0 / 72.0
+$script:richLines = New-Object 'System.Collections.Generic.Queue[object]'
+$script:richAfter = 0.0
+$script:fontCache = @{}
+# Unlike @{}, this table tells "Word" from "word": their widths differ.
+$script:widthCache = [Collections.Hashtable]::new([StringComparer]::Ordinal)
+$script:textFormat = [Drawing.StringFormat]::new([Drawing.StringFormat]::GenericTypographic)
+$script:textFormat.FormatFlags = $script:textFormat.FormatFlags -bor [Drawing.StringFormatFlags]::MeasureTrailingSpaces -bor [Drawing.StringFormatFlags]::NoWrap
+function Get-RichFont([string]$name, [double]$size, [bool]$bold, [bool]$italic, [bool]$underline, [bool]$strike) {
+    if (-not $name) { $name = 'Segoe UI' }
+    $key = "$name|$size|$bold|$italic|$underline|$strike"
+    if (-not $script:fontCache.ContainsKey($key)) {
+        $style = [Drawing.FontStyle]::Regular
+        if ($bold) { $style = $style -bor [Drawing.FontStyle]::Bold }
+        if ($italic) { $style = $style -bor [Drawing.FontStyle]::Italic }
+        if ($underline) { $style = $style -bor [Drawing.FontStyle]::Underline }
+        if ($strike) { $style = $style -bor [Drawing.FontStyle]::Strikeout }
+        $created = [Drawing.Font]::new($name, [single]$size, $style, [Drawing.GraphicsUnit]::Point)
+        $em = $created.FontFamily.GetEmHeight($style)
+        $script:fontCache[$key] = [pscustomobject]@{
+            Key = $key
+            Font = $created
+            Ascent = $created.FontFamily.GetCellAscent($style) * $size * $script:unit / $em
+            Height = $created.FontFamily.GetLineSpacing($style) * $size * $script:unit / $em
+        }
+    }
+    return $script:fontCache[$key]
+}
+function Measure-RichText($graphics, $font, [string]$text) {
+    $key = $font.Key + '|' + $text
+    if (-not $script:widthCache.ContainsKey($key)) {
+        $script:widthCache[$key] = [double]$graphics.MeasureString($text, $font.Font, [Drawing.PointF]::Empty, $script:textFormat).Width
+    }
+    return $script:widthCache[$key]
+}
+function Add-RichLine($state, [bool]$last) {
+    $parts = $state.Parts
+    $end = $parts.Count
+    while ($end -gt 0 -and $parts[$end - 1].Space) { $end-- }
+    $height = 0.0; $ascent = 0.0
+    foreach ($part in $parts) {
+        $height = [math]::Max($height, $part.Font.Height)
+        $ascent = [math]::Max($ascent, $part.Font.Ascent)
+    }
+    if ($parts.Count -eq 0) { $height = $state.Mark.Height; $ascent = $state.Mark.Ascent }
+    $natural = $height
+    if ($state.Paragraph.line -gt 0) {
+        $fixed = $state.Paragraph.line / 20.0 * $script:unit
+        switch ($state.Paragraph.line_rule) {
+            'Auto' { $height = $natural * $state.Paragraph.line / 240.0 }
+            'AtLeast' { $height = [math]::Max($natural, $fixed) }
+            'Exact' { $height = $fixed }
+        }
+    }
+    $right = if ($end -gt 0) { $parts[$end - 1].X + $parts[$end - 1].Width } else { $state.Start }
+    $free = [math]::Max(0.0, $state.Limit - $right)
+    $shift = 0.0; $extra = 0.0
+    $alignment = $state.Paragraph.alignment
+    if ($alignment -eq 'Center') { $shift = $free / 2 }
+    elseif ($alignment -eq 'Right') { $shift = $free }
+    elseif ($alignment -eq 'Justify' -and -not $last -and -not $state.HasTab) {
+        $spaces = 0
+        for ($i = 0; $i -lt $end; $i++) { if ($parts[$i].Space) { $spaces++ } }
+        if ($spaces -gt 0) { $extra = $free / $spaces }
+    }
+    for ($i = 0; $i -lt $end; $i++) {
+        $parts[$i].X += $shift
+        if ($parts[$i].Space) { $shift += $extra }
+    }
+    if ($state.Label) { $parts.Add($state.Label); $state.Label = $null }
+    $state.Lines.Add([pscustomobject]@{
+        Parts = $parts; Height = $height; Baseline = $ascent + $height - $natural; Gap = $state.Gap
+    })
+    $state.Gap = 0.0
+    $state.Parts = New-Object 'System.Collections.Generic.List[object]'
+    $state.HasTab = $false
+    $state.Start = $state.Left
+    $state.X = $state.Left
+}
+function Format-RichParagraph($graphics, $paragraph, [double]$width) {
+    $left = [math]::Max(0.0, $paragraph.left * $script:unit)
+    $first = [math]::Max(0.0, $left + $paragraph.first_line * $script:unit)
+    $mark = Get-RichFont $paragraph.mark_font $paragraph.mark_size $false $false $false $false
+    $state = [pscustomobject]@{
+        Paragraph = $paragraph; Mark = $mark; Label = $null; HasTab = $false
+        Left = $left; Start = $first; X = $first
+        Limit = [math]::Max($left + 36.0, $width - [math]::Max(0.0, $paragraph.right * $script:unit))
+        Gap = [math]::Max($script:richAfter, $paragraph.before * $script:unit)
+        Parts = (New-Object 'System.Collections.Generic.List[object]')
+        Lines = (New-Object 'System.Collections.Generic.List[object]')
+    }
+    $script:richAfter = $paragraph.after * $script:unit
+    if ($paragraph.label) {
+        $labelWidth = Measure-RichText $graphics $mark $paragraph.label
+        $state.Label = [pscustomobject]@{ Text = $paragraph.label; Font = $mark; X = $first; Width = $labelWidth; Space = $false; Color = $null }
+        $state.X = [math]::Max($left, $first + $labelWidth + 4)
+        if ($paragraph.first_line -ge 0) { $state.X = $first + $labelWidth + 4 }
+        $state.Start = $state.X
+    }
+    # A word may be split between runs, so it is placed only once complete.
+    $word = New-Object 'System.Collections.Generic.List[object]'
+    $placeWord = {
+        if ($word.Count -gt 0) {
+            $wordWidth = 0.0
+            foreach ($piece in $word) { $wordWidth += $piece.Width }
+            if ($state.X + $wordWidth -gt $state.Limit + 0.5 -and $state.Parts.Count -gt 0) { Add-RichLine $state $false }
+            foreach ($piece in $word) {
+                $piece.X = $state.X
+                $state.Parts.Add($piece)
+                $state.X += $piece.Width
+            }
+            $word.Clear()
+        }
+    }
+    foreach ($run in $paragraph.runs) {
+        $font = Get-RichFont $run.font $run.size $run.bold $run.italic $run.underline $run.strike
+        foreach ($match in [regex]::Matches([string]$run.text, "\n|\t| |[^\n\t ]+")) {
+            $text = $match.Value
+            if ($text -eq "`n") { . $placeWord; Add-RichLine $state $true; continue }
+            if ($text -eq "`t") {
+                . $placeWord
+                $stop = $null
+                foreach ($tab in $paragraph.tabs) {
+                    if ($tab * $script:unit -gt $state.X + 1) { $stop = $tab * $script:unit; break }
+                }
+                if ($null -eq $stop) { $stop = ([math]::Floor(($state.X + 1) / 50.0) + 1) * 50.0 }
+                if ($stop -gt $state.Limit) { $stop = $state.X + (Measure-RichText $graphics $font ' ') * 4 }
+                $state.Parts.Add([pscustomobject]@{ Text = ''; Font = $font; X = $state.X; Width = $stop - $state.X; Space = $false; Color = $null })
+                $state.X = $stop
+                $state.HasTab = $true
+                continue
+            }
+            $partWidth = Measure-RichText $graphics $font $text
+            if ($text -eq ' ') {
+                . $placeWord
+                $state.Parts.Add([pscustomobject]@{ Text = $text; Font = $font; X = $state.X; Width = $partWidth; Space = $true; Color = $run.color })
+                $state.X += $partWidth
+                continue
+            }
+            # A word longer than a line is cut into pieces that fit.
+            while ($partWidth -gt $state.Limit - $state.Left -and $text.Length -gt 1) {
+                . $placeWord
+                $count = [math]::Max(1, [math]::Min($text.Length - 1, [int][math]::Floor($text.Length * ($state.Limit - $state.Left) / $partWidth) - 1))
+                $chunk = $text.Substring(0, $count)
+                $word.Add([pscustomobject]@{ Text = $chunk; Font = $font; X = 0.0; Width = (Measure-RichText $graphics $font $chunk); Space = $false; Color = $run.color })
+                . $placeWord
+                $text = $text.Substring($count)
+                $partWidth = Measure-RichText $graphics $font $text
+            }
+            $word.Add([pscustomobject]@{ Text = $text; Font = $font; X = 0.0; Width = $partWidth; Space = $false; Color = $run.color })
+        }
+    }
+    . $placeWord
+    Add-RichLine $state $true
+    return ,$state.Lines
+}
+
 $onBegin = [Drawing.Printing.PrintEventHandler] {
     param($sender,$e)
     $script:index = 0
     $script:pageNumber = 0
     $script:pending.Clear()
+    $script:richLines.Clear()
+    $script:richAfter = 0.0
 }
 $document.add_BeginPrint($onBegin)
 $onPage = [Drawing.Printing.PrintPageEventHandler] {
@@ -141,10 +314,9 @@ $onPage = [Drawing.Printing.PrintPageEventHandler] {
     $g = $e.Graphics
     # Some printer drivers retain their own MarginBounds after the print dialog.
     # Use the manifest margin against the physical page so PDF output matches the UI.
-    $marginPrinter = [int][math]::Round($marginMm * 100.0 / 25.4)
-    $bounds = [Drawing.Rectangle]::new($marginPrinter, $marginPrinter,
-        [math]::Max(1, $e.PageBounds.Width - 2 * $marginPrinter),
-        [math]::Max(1, $e.PageBounds.Height - 2 * $marginPrinter))
+    $bounds = [Drawing.Rectangle]::new($marginLeft, $marginTop,
+        [math]::Max(1, $e.PageBounds.Width - $marginLeft - $marginRight),
+        [math]::Max(1, $e.PageBounds.Height - $marginTop - $marginBottom))
     $lineHeight = [math]::Max(1,[math]::Ceiling($script:font.GetHeight($g) * 1.24))
     $y = [single]$bounds.Top
     # Reserve a footer line before laying out content; the footer never overlaps a picture.
@@ -163,8 +335,33 @@ $onPage = [Drawing.Printing.PrintPageEventHandler] {
             $pageHasContent = $true
             continue
         }
+        if ($script:richLines.Count -gt 0) {
+            $line = $script:richLines.Peek()
+            # Paragraph spacing is not carried over to the top of a new page.
+            $gap = if ($pageHasContent) { $line.Gap } else { 0.0 }
+            if ($pageHasContent -and $y + $gap + $line.Height -gt $maxY) { break }
+            [void]$script:richLines.Dequeue()
+            $baseline = $y + $gap + $line.Baseline
+            foreach ($part in $line.Parts) {
+                if ($part.Text.Length -eq 0) { continue }
+                $color = if ($part.Color) { [Drawing.Color]::FromArgb($part.Color[0], $part.Color[1], $part.Color[2]) } else { [Drawing.Color]::Black }
+                $brush = [Drawing.SolidBrush]::new($color)
+                try {
+                    $g.DrawString($part.Text, $part.Font.Font, $brush, [single]($bounds.Left + $part.X), [single]($baseline - $part.Font.Ascent), $script:textFormat)
+                } finally { $brush.Dispose() }
+            }
+            $y = [single]($y + $gap + $line.Height)
+            $pageHasContent = $true
+            continue
+        }
         if ($script:index -ge $script:blocks.Count) { break }
         $item = $script:blocks[$script:index]
+        if ($item.Type -eq 'F') {
+            $script:index++
+            foreach ($line in (Format-RichParagraph $g $item.Paragraph $width)) { $script:richLines.Enqueue($line) }
+            continue
+        }
+        $script:richAfter = 0.0
         if ($item.Type -eq 'P') {
             $script:index++
             if ($pageHasContent) { break }
@@ -269,7 +466,7 @@ $onPage = [Drawing.Printing.PrintPageEventHandler] {
             } finally { $alignment.Dispose() }
         } finally { $footerFont.Dispose() }
     }
-    $e.HasMorePages = ($script:index -lt $script:blocks.Count -or $script:pending.Count -gt 0)
+    $e.HasMorePages = ($script:index -lt $script:blocks.Count -or $script:pending.Count -gt 0 -or $script:richLines.Count -gt 0)
 }
 $document.add_PrintPage($onPage)
 if ($PdfTestOutput) {

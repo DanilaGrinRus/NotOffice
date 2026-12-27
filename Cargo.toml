@@ -1,6 +1,6 @@
 [package]
 name = "notoffice"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2021"
 description = "NotOffice: a fast, free, local DOCX/XLSX/PDF/TXT editor. No subscriptions."
 license = "MIT"
@@ -11,9 +11,9 @@ name = "liteoffice"
 [dependencies]
 eframe = "0.28"
 rfd = "0.14"
-quick-xml = "0.37"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
-calamine = "0.37"
+quick-xml = "0.41"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+calamine = "0.39"
 cfb = "0.15"
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

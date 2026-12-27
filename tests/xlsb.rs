@@ -74,7 +74,7 @@ fn damaged_real_worksheet_is_reported_instead_of_silently_skipped() {
     let mut target = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
     for index in 0..source.len() {
         let mut entry = source.by_index(index).unwrap();
-        let name = entry.name().to_owned();
+        let name = entry.name().unwrap().into_owned();
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes).unwrap();
         if name == "xl/worksheets/sheet1.bin" {

@@ -192,6 +192,8 @@ struct NotOfficeApp {
     fonts_initialized: bool,
     print_receiver: Option<std::sync::mpsc::Receiver<String>>,
     print_settings: print::PageSettings,
+    /// The user replaced the margins of the open DOCX with their own.
+    ignore_document_page: bool,
     theme: Theme,
     decimal_separator: DecimalSeparator,
     document_view_rect: Option<egui::Rect>,
@@ -314,6 +316,7 @@ impl Default for NotOfficeApp {
             fonts_initialized: false,
             print_receiver: None,
             print_settings: saved_print_settings,
+            ignore_document_page: false,
             theme: saved_theme,
             decimal_separator: saved_decimal_separator,
             document_view_rect: None,
@@ -1489,6 +1492,17 @@ impl NotOfficeApp {
             )
             .into();
         }
+    }
+
+    /// Preview, print and PDF export use the page box stored in the DOCX unless
+    /// the user chose their own. Preferences keep only the user's values.
+    fn sync_document_page(&mut self) {
+        self.print_settings.document = self
+            .docx
+            .as_ref()
+            .and_then(|package| package.model.page)
+            .filter(|_| !self.ignore_document_page)
+            .map(print::DocumentBox::new);
     }
 
     fn prepare_docx_focus(&self, ctx: &egui::Context) {
@@ -4788,6 +4802,7 @@ impl NotOfficeApp {
                 }
             }
         }
+        self.sync_document_page();
         let previous_page_settings = self.print_settings;
         let previous_zoom = self.zoom;
         let previous_theme = self.theme;
@@ -4838,14 +4853,15 @@ impl NotOfficeApp {
         // toolbar interaction; using a plan made before it caused stale ranges
         // to index the new model and could crash the process.
         let page_settings = self.print_settings.sanitized();
-        let points_per_mm = 72.0 / 25.4;
+        let points_per_mm = PIXELS_PER_POINT * 72.0 / 25.4;
         let (page_width_mm, page_height_mm) = page_settings.page_size_mm();
         let page_width = page_width_mm * points_per_mm * self.zoom;
         let page_height = page_height_mm * points_per_mm * self.zoom;
-        let margin_left = page_settings.margin_mm * points_per_mm * self.zoom;
-        let margin_right = margin_left;
-        let margin_top = margin_left;
-        let margin_bottom = margin_left;
+        let margins = page_settings.margins();
+        let margin_left = margins.left * points_per_mm * self.zoom;
+        let margin_right = margins.right * points_per_mm * self.zoom;
+        let margin_top = margins.top * points_per_mm * self.zoom;
+        let margin_bottom = margins.bottom * points_per_mm * self.zoom;
         let content_width = page_width - margin_left - margin_right;
         let content_height = page_height - margin_top - margin_bottom;
         let (flow_blocks, page_ranges) = self
@@ -4857,6 +4873,10 @@ impl NotOfficeApp {
             .unwrap_or_default();
 
         self.shell_status_bar(ctx);
+        let document_fonts = self.docx.as_ref().map_or_else(Vec::new, |package| {
+            ensure_document_fonts(ctx, &package.model);
+            package.model.fonts.clone()
+        });
 
         let document_panel = egui::CentralPanel::default().show(ctx, |ui| {
             if self.decision_pending() {
@@ -5035,11 +5055,51 @@ impl NotOfficeApp {
                                         .collect();
                                 }
                                 let page_count = page_ranges.len();
+                                // Jumping to a match or to the first field needs
+                                // the exact position of everything above it.
+                                let show_all_pages =
+                                    self.search_scroll_requested || self.docx_focus_pending;
+                                let focused = ui.memory(|memory| memory.focused());
+                                // One spare screen on each side keeps scrolling and
+                                // Tab navigation continuous.
+                                let near_view = ui
+                                    .clip_rect()
+                                    .expand2(egui::vec2(f32::INFINITY, clip_size.y));
                                 for (page_index, block_range) in page_ranges.iter().enumerate() {
                                     if page_index > 0 {
                                         ui.add_space(24.0 * self.zoom);
                                     }
-                                    egui::Frame::none()
+                                    let page_key = egui::Id::new((
+                                        "docx-page-height",
+                                        self.docx_editor_generation,
+                                        page_index,
+                                        block_range,
+                                        page_width.to_bits(),
+                                        page_height.to_bits(),
+                                    ));
+                                    let known_height =
+                                        ui.data(|data| data.get_temp::<f32>(page_key));
+                                    if let Some(height) = known_height.filter(|_| !show_all_pages) {
+                                        let size = egui::vec2(page_width, height);
+                                        let area = egui::Rect::from_min_size(ui.cursor().min, size);
+                                        // egui drops the focus of an editor that is
+                                        // not shown, so its page always stays.
+                                        let has_focus = focused.is_some_and(|focused| {
+                                            flow_blocks[block_range.clone()].iter().any(|block| {
+                                                block_has_editor(
+                                                    block,
+                                                    &package.model,
+                                                    self.docx_editor_generation,
+                                                    focused,
+                                                )
+                                            })
+                                        });
+                                        if !has_focus && !near_view.intersects(area) {
+                                            ui.allocate_space(size);
+                                            continue;
+                                        }
+                                    }
+                                    let page = egui::Frame::none()
                                         .fill(ui_theme::page())
                                         .stroke(egui::Stroke::new(
                                             1.0_f32,
@@ -5067,10 +5127,14 @@ impl NotOfficeApp {
                                                     egui::vec2(content_width, content_height),
                                                     egui::Layout::top_down(egui::Align::Min),
                                                     |ui| {
+                                                        // Gaps come from the document only.
+                                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                                        let mut previous_after = 0.0_f32;
                                                         let mut paragraph_options =
                                                             ParagraphRenderOptions {
                                                                 content_width,
                                                                 zoom: self.zoom,
+                                                                fonts: &document_fonts,
                                                                 query: &search_query,
                                                                 current_match: current_match
                                                                     .clone(),
@@ -5087,6 +5151,15 @@ impl NotOfficeApp {
                                                                 reveal_focused: viewport_changed,
                                                             };
                                                         for block_index in block_range.clone() {
+                                                            let (before, after) = block_spacing(
+                                                                &flow_blocks[block_index],
+                                                                &package.model,
+                                                                self.zoom,
+                                                            );
+                                                            ui.add_space(
+                                                                before.max(previous_after),
+                                                            );
+                                                            previous_after = after;
                                                             match &flow_blocks[block_index] {
                                                                 FlowBlock::Image {
                                                                     index,
@@ -5132,11 +5205,6 @@ impl NotOfficeApp {
                                                                     );
                                                                 }
                                                             }
-                                                            if block_index + 1 < block_range.end {
-                                                                ui.add_space(
-                                                                    PARAGRAPH_GAP * self.zoom,
-                                                                );
-                                                            }
                                                         }
                                                     },
                                                 );
@@ -5155,6 +5223,8 @@ impl NotOfficeApp {
                                                 },
                                             );
                                         });
+                                    let height = page.response.rect.height();
+                                    ui.data_mut(|data| data.insert_temp(page_key, height));
                                 }
                             } else if let Some(package) = self.legacy_doc.as_ref() {
                                 if self.legacy_doc_textures.is_empty() && !package.images.is_empty()

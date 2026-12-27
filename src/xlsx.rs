@@ -1,5 +1,6 @@
+use crate::xml_text::text_part;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::Reader;
+use quick_xml::{Reader, XmlVersion};
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::Path;
@@ -217,7 +218,12 @@ fn attribute(event: &BytesStart<'_>, name: &[u8]) -> Option<String> {
         .attributes()
         .flatten()
         .find(|attribute| attribute.key.as_ref() == name)
-        .and_then(|attribute| attribute.unescape_value().ok().map(|v| v.into_owned()))
+        .and_then(|attribute| {
+            attribute
+                .normalized_value(XmlVersion::Implicit1_0)
+                .ok()
+                .map(|v| v.into_owned())
+        })
 }
 
 fn parse_rgb(value: &str) -> Option<[u8; 3]> {
@@ -409,12 +415,10 @@ fn parse_shared_strings(xml: &[u8]) -> Result<Vec<String>, XlsxError> {
             }
             Event::Start(event) if in_string && event.name().as_ref() == b"t" => in_text = true,
             Event::End(event) if event.name().as_ref() == b"t" => in_text = false,
-            Event::Text(text) if in_text => {
-                value.push_str(
-                    &text
-                        .unescape()
-                        .map_err(|error| XlsxError::InvalidWorkbook(error.to_string()))?,
-                );
+            event @ (Event::Text(_) | Event::GeneralRef(_)) if in_text => {
+                if let Some(text) = text_part(&event) {
+                    value.push_str(&text.map_err(XlsxError::InvalidWorkbook)?);
+                }
             }
             Event::Eof => break,
             _ => {}
@@ -567,19 +571,15 @@ fn parse_worksheet(
                 in_inline_text = true
             }
             Event::End(event) if event.name().as_ref() == b"t" => in_inline_text = false,
-            Event::Text(text) if in_formula => {
-                formula.push_str(
-                    &text
-                        .unescape()
-                        .map_err(|error| XlsxError::InvalidWorkbook(error.to_string()))?,
-                );
+            event @ (Event::Text(_) | Event::GeneralRef(_)) if in_formula => {
+                if let Some(text) = text_part(&event) {
+                    formula.push_str(&text.map_err(XlsxError::InvalidWorkbook)?);
+                }
             }
-            Event::Text(text) if in_value || in_inline_text => {
-                value.push_str(
-                    &text
-                        .unescape()
-                        .map_err(|error| XlsxError::InvalidWorkbook(error.to_string()))?,
-                );
+            event @ (Event::Text(_) | Event::GeneralRef(_)) if in_value || in_inline_text => {
+                if let Some(text) = text_part(&event) {
+                    value.push_str(&text.map_err(XlsxError::InvalidWorkbook)?);
+                }
                 if value.len() > MAX_CELL_TEXT_BYTES {
                     return Err(XlsxError::ResourceLimit(
                         "a cell value exceeds 1 MiB".into(),
@@ -780,5 +780,21 @@ mod tests {
             cell_position("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"),
             None
         );
+    }
+
+    #[test]
+    fn xml_entities_are_kept_in_strings_and_formulas() {
+        let shared = br#"<sst><si><t>A &amp; B &lt;1&gt; &#1071;</t></si></sst>"#;
+        let strings = parse_shared_strings(shared).unwrap();
+        assert_eq!(strings, ["A & B <1> \u{42f}"]);
+        let sheet = br#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>x &amp;&amp; y</t></is></c></row></sheetData></worksheet>"#;
+        let parsed = parse_worksheet(sheet, &strings, "S".into(), &[], &[], 0).unwrap();
+        let values: Vec<_> = parsed
+            .0
+            .cells
+            .iter()
+            .map(|cell| cell.value.as_str())
+            .collect();
+        assert_eq!(values, ["A & B <1> \u{42f}", "x && y"]);
     }
 }
