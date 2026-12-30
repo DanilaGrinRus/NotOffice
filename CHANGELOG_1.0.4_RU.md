@@ -20,7 +20,7 @@
 
 253 тестов PASS, 9 ignored; fmt/check/clippy/release PASS.
 Ручная проверка 1.0.4 в настоящем окне: PARTIAL / NOT VERIFIED для полного
-набора сценариев; подробности — REPORT_1_0_4_RU.md.
+набора сценариев.
 
 
 ## Таблицы XLSX
