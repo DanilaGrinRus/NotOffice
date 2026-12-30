@@ -471,7 +471,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.open_new_blank_window();
-                ui.close_menu();
+                ui.close();
             }
             ui.separator();
             if ui
@@ -479,7 +479,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.open_document_in_new_window();
-                ui.close_menu();
+                ui.close();
             }
             let recents = self.recent_paths.clone();
             ui.separator();
@@ -496,7 +496,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.save_document_as(false);
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .add_enabled(
@@ -509,7 +509,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.save_legacy_layout();
-                ui.close_menu();
+                ui.close();
             }
             ui.separator();
             if ui
@@ -520,7 +520,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.export_text();
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .add_enabled(
@@ -537,7 +537,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.create_clean_copy();
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .add_enabled(
@@ -547,7 +547,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.export_csv();
-                ui.close_menu();
+                ui.close();
             }
             let can_export_pdf = cfg!(windows)
                 && self.print_receiver.is_none()
@@ -560,7 +560,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.export_pdf();
-                ui.close_menu();
+                ui.close();
             }
             let can_export_html = self.docx.is_some() || self.spreadsheet.is_some();
             if ui
@@ -571,7 +571,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.export_html();
-                ui.close_menu();
+                ui.close();
             }
         });
     }
@@ -589,7 +589,7 @@ impl NotOfficeApp {
                     };
                     if ui.selectable_label(self.theme == theme, label).clicked() {
                         self.set_theme(theme);
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             });
@@ -612,7 +612,7 @@ impl NotOfficeApp {
                             .clicked()
                         {
                             self.set_decimal_separator(separator);
-                            ui.close_menu();
+                            ui.close();
                         }
                     }
                 },
@@ -631,7 +631,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.undo();
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .add_enabled(
@@ -641,7 +641,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.redo();
-                ui.close_menu();
+                ui.close();
             }
             ui.separator();
             if ui
@@ -654,7 +654,7 @@ impl NotOfficeApp {
                 self.search_active = true;
                 self.search_focus_requested = true;
                 self.docx_focus_pending = false;
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .add_enabled(
@@ -667,7 +667,7 @@ impl NotOfficeApp {
                 self.replace_open = true;
                 self.search_focus_requested = true;
                 self.docx_focus_pending = false;
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .add_enabled(
@@ -683,7 +683,7 @@ impl NotOfficeApp {
                 } else {
                     self.select_all_text = true;
                 }
-                ui.close_menu();
+                ui.close();
             }
             if self.legacy_doc.is_some() || self.spreadsheet.is_some() {
                 ui.separator();
@@ -693,7 +693,7 @@ impl NotOfficeApp {
                         .clicked()
                 {
                     self.request_legacy_edit();
-                    ui.close_menu();
+                    ui.close();
                 }
                 if self.spreadsheet.is_some()
                     && ui
@@ -709,7 +709,7 @@ impl NotOfficeApp {
                         .clicked()
                 {
                     self.edit_workbook_copy();
-                    ui.close_menu();
+                    ui.close();
                 }
             }
         });
@@ -727,7 +727,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.open_path_in_new_window(path.clone());
-                ui.close_menu();
+                ui.close();
             }
         }
         if !recents.is_empty() {
@@ -741,14 +741,14 @@ impl NotOfficeApp {
             .clicked()
         {
             self.clear_recent_files();
-            ui.close_menu();
+            ui.close();
         }
         if ui
             .button(tr!("Открыть папку восстановления", "Open recovery folder"))
             .clicked()
         {
             self.open_recovery_folder();
-            ui.close_menu();
+            ui.close();
         }
         if ui
             .button(tr!(
@@ -758,7 +758,7 @@ impl NotOfficeApp {
             .clicked()
         {
             self.delete_recovery_folders();
-            ui.close_menu();
+            ui.close();
         }
     }
 
@@ -1130,7 +1130,8 @@ impl NotOfficeApp {
             apply = Some(current.saturating_sub(2).max(12));
             self.docx_refocus = true;
         }
-        let mut points = f32::from(current) / 2.0;
+        let shown = f32::from(current) / 2.0;
+        let mut points = shown;
         // Typing "14" must not pass through 1 pt, so the value is taken on
         // Enter or when the field loses focus.
         let input = ui.add(
@@ -1144,7 +1145,16 @@ impl NotOfficeApp {
         if input.clicked() {
             self.docx_focus_pending = false;
         }
-        if input.changed() {
+        // A click into the document takes the focus after this field was drawn;
+        // the number typed until then is still in egui's memory.
+        let escaped = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        if !input.changed() && !input.has_focus() && self.size_target.is_some() && !escaped {
+            let typed = ui.data_mut(|data| data.remove_temp::<String>(input.id));
+            let typed = typed.and_then(|text| text.trim().replace(',', ".").parse().ok());
+            points = typed.unwrap_or(shown);
+        }
+        // The field also reports every typed digit as a change of its text.
+        if points != shown {
             apply = Some((points * 2.0).round().clamp(12.0, 144.0) as u16);
         } else if input.has_focus() {
             self.size_target = self.docx_selection;
@@ -1191,7 +1201,7 @@ impl NotOfficeApp {
             .unwrap_or(tr!("Лист", "Sheet"));
         let names = book.sheet_names().map(str::to_owned).collect::<Vec<_>>();
         let previous = book.selected_sheet;
-        egui::ComboBox::from_id_source("document_sheet")
+        egui::ComboBox::from_id_salt("document_sheet")
             .selected_text(RichText::new(selected_name).size(11.5))
             .width(130.0)
             .show_ui(ui, |ui| {
@@ -1419,7 +1429,7 @@ impl NotOfficeApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr!("Изображения при печати", "Images when printing")).size(11.5).color(theme::muted()));
-                    egui::ComboBox::from_id_source("page_setup_scale")
+                    egui::ComboBox::from_id_salt("page_setup_scale")
                         .selected_text(match self.print_settings.image_scale {
                             liteoffice::print::ImageScale::OriginalSize => tr!("Оригинальный размер", "Original size"),
                             liteoffice::print::ImageScale::FitToWidth => tr!("По ширине", "Fit to width"),
@@ -1529,7 +1539,7 @@ impl NotOfficeApp {
                             )
                             .fill(theme::card())
                             .stroke(Stroke::new(1.0_f32, theme::line()))
-                            .rounding(egui::Rounding::same(6.0))
+                            .corner_radius(egui::CornerRadius::same(6))
                             .min_size(Vec2::new(0.0, 27.0)),
                         )
                         .on_hover_text(tr!(
@@ -1579,17 +1589,17 @@ impl NotOfficeApp {
             }
             if !recents.is_empty() {
                 ui.add_space(26.0);
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(theme::card())
                     .stroke(Stroke::new(1.0_f32, theme::line()))
-                    .rounding(egui::Rounding::same(9.0))
+                    .corner_radius(egui::CornerRadius::same(9))
                     .shadow(egui::epaint::Shadow {
-                        offset: egui::vec2(0.0, 4.0),
-                        blur: 16.0,
-                        spread: 0.0,
+                        offset: [0, 4],
+                        blur: 16,
+                        spread: 0,
                         color: egui::Color32::from_black_alpha(20),
                     })
-                    .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+                    .inner_margin(egui::Margin::symmetric(14, 12))
                     .show(ui, |ui| {
                         ui.set_width(420.0);
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {

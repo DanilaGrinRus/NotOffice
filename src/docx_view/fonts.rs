@@ -168,10 +168,7 @@ pub(crate) fn family(
 ) -> (egui::FontFamily, bool) {
     if let Some(face) = face {
         let family = egui::FontFamily::Name(Arc::from(family_key(face, style_index(format))));
-        let ready = ctx.fonts(|fonts| {
-            let fonts = fonts.lock();
-            fonts.fonts.definitions().families.contains_key(&family)
-        });
+        let ready = ctx.fonts(|fonts| fonts.definitions().families.contains_key(&family));
         if ready {
             // Tahoma ships without an italic file.
             return (family, format.italic && face.name == "Tahoma");
@@ -222,12 +219,12 @@ pub(crate) fn ensure_document_fonts(ctx: &egui::Context, model: &DocumentModel) 
             let Ok(bytes) = std::fs::read(path) else {
                 continue;
             };
-            let definitions: &mut egui::FontDefinitions = definitions
-                .get_or_insert_with(|| ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone()));
+            let definitions: &mut egui::FontDefinitions =
+                definitions.get_or_insert_with(|| ctx.fonts(|fonts| fonts.definitions().clone()));
             let key = family_key(face, style);
             definitions
                 .font_data
-                .insert(key.clone(), egui::FontData::from_owned(bytes));
+                .insert(key.clone(), egui::FontData::from_owned(bytes).into());
             let mut stack = vec![key.clone()];
             if let Some(fallback) = definitions.families.get(&egui::FontFamily::Proportional) {
                 stack.extend(fallback.iter().cloned());

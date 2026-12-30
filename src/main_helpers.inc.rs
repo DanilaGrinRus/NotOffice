@@ -441,7 +441,7 @@ fn render_legacy_doc(
     let (paper_width_mm, _) = page_settings.page_size_mm();
     let paper_width_px = paper_width_mm * 96.0 / 25.4 * zoom;
     let margin_px = page_settings.margin_mm * 96.0 / 25.4 * zoom;
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(egui::Color32::WHITE)
         .inner_margin(margin_px)
         .show(ui, |ui| {
@@ -499,7 +499,7 @@ fn render_legacy_doc(
                         for i in 0..textures.len() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(tfm!("Изображение {}", "Image {}", i + 1));
-                                egui::ComboBox::from_id_source(("doc-image-anchor", i))
+                                egui::ComboBox::from_id_salt(("doc-image-anchor", i))
                                     .selected_text(match image_anchors[i] {
                                         Some(index) => tfm!("После абзаца {}", "After paragraph {}", index + 1),
                                         None => tr!("Только галерея", "Gallery only").to_owned(),
@@ -554,7 +554,7 @@ fn render_legacy_doc(
                                             .filter(|link| link.paragraph_index == *paragraph_index).collect();
                                         let matched = !search::ranges(paragraph, options.query, 1).is_empty();
                                         let active = options.current_hit.is_some_and(|hit| hit.target == SearchTarget::DocParagraph(*paragraph_index));
-                                        let response = egui::Frame::none().fill(if active {
+                                        let response = egui::Frame::NONE.fill(if active {
                                             ui_theme::search_active()
                                         } else if matched {
                                             ui_theme::search_hit()
@@ -689,7 +689,7 @@ fn install_windows_fonts(ctx: &egui::Context) {
     let load = |defs: &mut egui::FontDefinitions, name: &str, filename: &str| {
         let loaded = std::fs::read(root.join(filename)).is_ok_and(|bytes| {
             defs.font_data
-                .insert(name.into(), egui::FontData::from_owned(bytes));
+                .insert(name.into(), egui::FontData::from_owned(bytes).into());
             true
         });
         loaded.then(|| name.to_owned())
@@ -731,7 +731,7 @@ fn install_windows_fonts(ctx: &egui::Context) {
     if let Ok(bytes) = std::fs::read(root.join("seguisb.ttf")) {
         defs.font_data.insert(
             "Segoe UI Semibold".into(),
-            egui::FontData::from_owned(bytes),
+            egui::FontData::from_owned(bytes).into(),
         );
         semibold.push("Segoe UI Semibold".to_string());
     }

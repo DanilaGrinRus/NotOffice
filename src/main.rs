@@ -50,8 +50,6 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1180.0, 800.0])
             .with_min_inner_size([680.0, 480.0])
             .with_icon(app_icon()),
-        follow_system_theme: false,
-        default_theme: eframe::Theme::Light,
         ..Default::default()
     };
     eframe::run_native(
@@ -61,6 +59,7 @@ fn main() -> eframe::Result<()> {
             // Fonts and the visual style must exist before the first frame:
             // egui applies ctx.set_fonts() at the start of the next frame.
             liteoffice::i18n::load();
+            cc.egui_ctx.set_theme(egui::Theme::Light);
             install_windows_fonts(&cc.egui_ctx);
             ui_theme::install(&cc.egui_ctx, Theme::Light);
             ui_theme::mark_fonts_ready(&cc.egui_ctx);
@@ -1052,7 +1051,7 @@ impl NotOfficeApp {
                     });
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut dialog.text)
-                        .id_source(text_id)
+                        .id_salt(text_id)
                         .desired_width(320.0)
                         .char_limit(32767),
                 );
@@ -5075,7 +5074,7 @@ impl NotOfficeApp {
             }
             if let Some(document) = self.text.as_mut() {
                 egui::ScrollArea::vertical()
-                    .id_source(("plain-text-scroll", self.docx_editor_generation))
+                    .id_salt(("plain-text-scroll", self.docx_editor_generation))
                     .show(ui, |ui| {
                         ui.visuals_mut().extreme_bg_color = ui_theme::text_bg();
                         ui.visuals_mut().selection.bg_fill = ui_theme::selection();
@@ -5102,7 +5101,7 @@ impl NotOfficeApp {
                         }
                         let size = ui.available_size().max(egui::vec2(100.0, 300.0));
                         let font = egui::FontId::monospace(14.0 * self.zoom);
-                        let row_height = ui.fonts(|fonts| fonts.row_height(&font));
+                        let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
                         let editor_rows = ((size.y / row_height) as usize).max(4);
                         let output = ui
                             .allocate_ui_with_layout(
@@ -5128,7 +5127,7 @@ impl NotOfficeApp {
                                 let (start, end) =
                                     liteoffice::text_document::TextDocument::unicode_word_range(
                                         &document.text,
-                                        cursor.ccursor.index,
+                                        cursor.index,
                                     );
                                 let mut state = output.state.clone();
                                 state
@@ -5218,7 +5217,7 @@ impl NotOfficeApp {
                 }
             } else {
                 egui::ScrollArea::both()
-                    .id_source(("document-scroll", self.docx_editor_generation))
+                    .id_salt(("document-scroll", self.docx_editor_generation))
                     .show(ui, |ui| {
                         let clip_size = ui.clip_rect().size();
                         let viewport_changed = self.docx_view_clip_size != Some(clip_size);
@@ -5292,16 +5291,16 @@ impl NotOfficeApp {
                                             continue;
                                         }
                                     }
-                                    let page = egui::Frame::none()
+                                    let page = egui::Frame::NONE
                                         .fill(ui_theme::page())
                                         .stroke(egui::Stroke::new(
                                             1.0_f32,
                                             egui::Color32::from_rgb(0xD8, 0xD1, 0xC3),
                                         ))
                                         .shadow(egui::epaint::Shadow {
-                                            offset: egui::vec2(0.0, 5.0),
-                                            blur: 18.0,
-                                            spread: 0.0,
+                                            offset: [0, 5],
+                                            blur: 18,
+                                            spread: 0,
                                             color: egui::Color32::from_black_alpha(34),
                                         })
                                         .show(ui, |ui| {

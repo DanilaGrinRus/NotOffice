@@ -930,7 +930,8 @@ impl SpreadsheetDocument {
             let key = (self.selected_sheet, row, column);
             let format_key = (self.selected_sheet, format_row, format_column);
             let mut format = self.formats.get(&format_key).copied().unwrap_or_default();
-            if ui
+            let shown = format.size;
+            let input = ui
                 .add_sized(
                     [44.0, 20.0],
                     egui::DragValue::new(&mut format.size)
@@ -940,9 +941,9 @@ impl SpreadsheetDocument {
                 .on_hover_text(tr!(
                     "Кегль выделенных ячеек, пт",
                     "Font size of selected cells, pt"
-                ))
-                .changed()
-            {
+                ));
+            // The field also reports every typed digit as a change of its text.
+            if input.changed() && format.size != shown {
                 changed |= self.format_selection(|cell| cell.size = format.size);
             }
             if ui
@@ -1016,7 +1017,7 @@ impl SpreadsheetDocument {
                 && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             let formula = ui.add(
                 egui::TextEdit::singleline(&mut self.formula_input)
-                    .id_source(formula_id)
+                    .id_salt(formula_id)
                     .desired_width(190.0)
                     .hint_text("=A1+B1"),
             );
@@ -1044,7 +1045,7 @@ impl SpreadsheetDocument {
             {
                 changed |= self.apply_formula();
             }
-            egui::ComboBox::from_id_source("workbook-decimals")
+            egui::ComboBox::from_id_salt("workbook-decimals")
                 .selected_text(match self.decimal_places {
                     Some(value) => value.to_string(),
                     None => tr!("Авто", "Auto").to_owned(),
@@ -1069,7 +1070,7 @@ impl SpreadsheetDocument {
             ui.menu_button(tr!("Строка", "Row"), |ui| {
                 if ui.button(tr!("Добавить выше", "Insert above")).clicked() {
                     changed |= self.insert_row_after_selected();
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .button(tr!("Копировать", "Copy"))
@@ -1079,7 +1080,7 @@ impl SpreadsheetDocument {
                     if let Some(text) = self.copy_row(self.selection.row.unwrap_or(row)) {
                         ui.ctx().copy_text(text);
                     }
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .add_enabled(
@@ -1089,7 +1090,7 @@ impl SpreadsheetDocument {
                     .clicked()
                 {
                     changed |= self.paste_selected_row_or_column();
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 ui.checkbox(
@@ -1100,7 +1101,7 @@ impl SpreadsheetDocument {
             ui.menu_button(tr!("Столбец", "Column"), |ui| {
                 if ui.button(tr!("Добавить левее", "Insert left")).clicked() {
                     changed |= self.insert_column_after_selected();
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .button(tr!("Копировать", "Copy"))
@@ -1110,7 +1111,7 @@ impl SpreadsheetDocument {
                     if let Some(text) = self.copy_column(self.selection.column.unwrap_or(column)) {
                         ui.ctx().copy_text(text);
                     }
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .add_enabled(
@@ -1120,7 +1121,7 @@ impl SpreadsheetDocument {
                     .clicked()
                 {
                     changed |= self.paste_selected_row_or_column();
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 ui.checkbox(
@@ -1133,7 +1134,7 @@ impl SpreadsheetDocument {
                     if let Some(text) = self.copy_row(self.selection.row.unwrap_or(row)) {
                         ui.ctx().copy_text(text);
                     }
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .button(tr!("Копировать столбец", "Copy column"))
@@ -1142,7 +1143,7 @@ impl SpreadsheetDocument {
                     if let Some(text) = self.copy_column(self.selection.column.unwrap_or(column)) {
                         ui.ctx().copy_text(text);
                     }
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .button(tr!("Копировать диапазон", "Copy range"))
@@ -1151,7 +1152,7 @@ impl SpreadsheetDocument {
                     if let Some(text) = self.copy_selected_range() {
                         ui.ctx().copy_text(text);
                     }
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 if ui
@@ -1162,7 +1163,7 @@ impl SpreadsheetDocument {
                     .clicked()
                 {
                     changed |= self.paste_selected_row_or_column();
-                    ui.close_menu();
+                    ui.close();
                 }
             });
             ui.menu_button(tr!("Цвет", "Colour"), |ui| {
@@ -1174,12 +1175,12 @@ impl SpreadsheetDocument {
                 ] {
                     if ui.button(label).clicked() {
                         changed |= self.set_selection_fill(Some(color));
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 if ui.button(tr!("Без цвета", "No colour")).clicked() {
                     changed |= self.set_selection_fill(None);
-                    ui.close_menu();
+                    ui.close();
                 }
             });
             ui.separator();
@@ -1639,7 +1640,7 @@ fn highlighted_cell_text(text: &str, query: &str, size: f32) -> egui::WidgetText
     if cursor < text.len() {
         job.append(&text[cursor..], 0.0, normal);
     }
-    egui::WidgetText::LayoutJob(job)
+    egui::WidgetText::LayoutJob(job.into())
 }
 
 /// The stored value as the user edits it. An unfinished number such as "2,"
@@ -1994,7 +1995,7 @@ fn render_cells(
     let column_widths = column_widths(&visible, columns.clone(), zoom);
     let mut selected = None;
 
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(egui::Color32::WHITE)
         .inner_margin(16.0 * zoom)
         .show(ui, |ui| {
@@ -2055,7 +2056,7 @@ fn render_cells(
             ui.style_mut().visuals.widgets.active.bg_fill =
                 egui::Color32::from_rgb(35, 35, 35);
             let scroll_output = egui::ScrollArea::both()
-                .id_source(("spreadsheet-cells", &sheet.sheet_name, rows.start, columns.start))
+                .id_salt(("spreadsheet-cells", &sheet.sheet_name, rows.start, columns.start))
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .horizontal_scroll_offset(scroll_offset)
                 .show(ui, |ui| {
@@ -2065,7 +2066,7 @@ fn render_cells(
                             // Headers live inside the same Grid and ScrollArea as
                             // the cells, so letters and row numbers move together
                             // with the table and stay centered over their cells.
-                            let corner = egui::Frame::none()
+                            let corner = egui::Frame::NONE
                                 .fill(egui::Color32::from_rgb(245, 242, 235))
                                 .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(205)))
                                 .show(ui, |ui| {
@@ -2076,7 +2077,7 @@ fn render_cells(
                                 let selected_column = selection
                                     .as_ref()
                                     .is_some_and(|selection| selection.column == Some(column));
-                                let header = egui::Frame::none()
+                                let header = egui::Frame::NONE
                                     .fill(egui::Color32::from_rgb(245, 242, 235))
                                     .stroke(egui::Stroke::new(
                                         if selected_column { 1.5_f32 } else { 1.0_f32 },
@@ -2144,7 +2145,7 @@ fn render_cells(
                             ui.end_row();
                             for row in rows.clone() {
                                 let selected_row = selection.as_ref().is_some_and(|selection| selection.row == Some(row));
-                                let response = egui::Frame::none()
+                                let response = egui::Frame::NONE
                                     .fill(egui::Color32::from_rgb(245, 242, 235))
                                     .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(205)))
                                     .show(ui, |ui| {
@@ -2269,7 +2270,7 @@ fn render_cells(
                                                 }
                                         },
                                     );
-                                    let response = egui::Frame::none()
+                                    let response = egui::Frame::NONE
                                         .fill(if is_target {
                                             egui::Color32::from_rgb(255, 214, 120)
                                         } else if search.paste_highlight.is_some_and(|(r1, c1, r2, c2)| {
@@ -2377,7 +2378,7 @@ fn render_cells(
                                                     if output.response.double_clicked() {
                                                         if let Some(pointer)=output.response.interact_pointer_pos() {
                                                             let cursor=output.galley.cursor_from_pos(pointer-output.galley_pos);
-                                                            let (start,end)=crate::text_document::TextDocument::unicode_word_range(&text,cursor.ccursor.index);
+                                                            let (start,end)=crate::text_document::TextDocument::unicode_word_range(&text,cursor.index);
                                                             let mut state=output.state.clone();
                                                             state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
                                                                 egui::text::CCursor::new(start),
@@ -2501,27 +2502,27 @@ fn render_cells(
                                             };
                                             if ui.button(tr!("Копировать строку", "Copy row")).clicked() {
                                                 set(edit, CellAction::CopyRow);
-                                                ui.close_menu();
+                                                ui.close();
                                             }
                                             if ui.button(tr!("Копировать столбец", "Copy column")).clicked() {
                                                 set(edit, CellAction::CopyColumn);
-                                                ui.close_menu();
+                                                ui.close();
                                             }
                                             if ui.button(tr!("Вставить", "Paste")).clicked() {
                                                 set(edit, CellAction::Paste);
-                                                ui.close_menu();
+                                                ui.close();
                                             }
                                             if ui.button(tr!("Вставить строку выше", "Insert row above")).clicked() {
                                                 set(edit, CellAction::InsertRow);
-                                                ui.close_menu();
+                                                ui.close();
                                             }
                                             if ui.button(tr!("Вставить столбец левее", "Insert column left")).clicked() {
                                                 set(edit, CellAction::InsertColumn);
-                                                ui.close_menu();
+                                                ui.close();
                                             }
                                             if ui.button(tr!("Очистить", "Clear")).clicked() {
                                                 set(edit, CellAction::Clear);
-                                                ui.close_menu();
+                                                ui.close();
                                             }
                                             ui.menu_button(tr!("Цвет", "Colour"), |ui| {
                                                 for (label, color) in [
@@ -2532,12 +2533,12 @@ fn render_cells(
                                                 ] {
                                                     if ui.button(label).clicked() {
                                                         set(edit, CellAction::Color(color));
-                                                        ui.close_menu();
+                                                        ui.close();
                                                     }
                                                 }
                                                 if ui.button(tr!("Без цвета", "No colour")).clicked() {
                                                     set(edit, CellAction::ClearColor);
-                                                    ui.close_menu();
+                                                    ui.close();
                                                 }
                                             });
                                         }

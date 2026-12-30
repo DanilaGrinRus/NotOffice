@@ -104,11 +104,11 @@ impl PdfView {
         if let Some((_, texture)) = self.cache.iter().find(|(index, _)| *index == self.selected) {
             let size = self.session.pages[self.selected];
             egui::ScrollArea::both()
-                .id_source(("pdf-raster", self.selected))
+                .id_salt(("pdf-raster", self.selected))
                 .show(ui, |ui| {
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(egui::Color32::WHITE)
-                        .inner_margin(egui::Margin::same(0.0))
+                        .inner_margin(egui::Margin::same(0))
                         .show(ui, |ui| {
                             // The PDF raster may contain transparency. Paint an explicit
                             // white paper backing so a dark window theme cannot tint or

@@ -111,7 +111,7 @@ impl ParagraphHit {
         let cursor = self.galley.cursor_from_pos(pointer - self.galley_pos);
         DocPosition {
             paragraph: self.paragraph,
-            offset: cursor.ccursor.index,
+            offset: cursor.index,
         }
     }
 }

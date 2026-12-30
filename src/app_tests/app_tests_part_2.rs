@@ -1455,6 +1455,19 @@ fn a_size_typed_before_clicking_the_document_goes_to_the_old_selection() {
         .map(|fragment| fragment.font_size_half_points)
         .collect();
     assert_eq!(sizes, [Some(36), None, Some(40), None]);
+    // Escape and a visit without typing change nothing.
+    let before = screen.model().clone();
+    for key in [Some(egui::Key::Escape), None] {
+        let size = screen.find("20.0 pt").center();
+        screen.click(size);
+        if let Some(key) = key {
+            screen.type_text("9");
+            screen.key(key, Default::default());
+        }
+        let second = screen.find("Второй крупный").center();
+        screen.click(second);
+        assert!(*screen.model() == before, "{key:?}");
+    }
 }
 
 #[test]
@@ -1485,7 +1498,7 @@ fn dragging_selects_across_paragraphs_and_keys_act_on_the_selection() {
     assert_eq!(formats, [true, true, true, false]);
     let output = screen.frame(vec![egui::Event::Copy]);
     assert_eq!(
-        output.platform_output.copied_text,
+        copied_text(&output),
         "Первый абзац\n\nВторой крупный"
     );
     // Typing replaces the selection and continues in the same place.
@@ -1894,4 +1907,14 @@ fn an_idle_window_does_not_redraw_itself() {
             screen.ctx.repaint_causes()
         );
     }
+}
+
+fn copied_text(output: &egui::FullOutput) -> String {
+    let mut commands = output.platform_output.commands.iter();
+    commands
+        .find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }

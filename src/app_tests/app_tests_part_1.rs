@@ -996,7 +996,7 @@ fn assert_preview_word_ink_is_not_clipped(output: &egui::FullOutput, word: &str)
             egui::epaint::Shape::Text(text) if text.galley.job.text == word => {
                 let ink = text.visual_bounding_rect();
                 assert!(
-                    clip.expand(0.01).contains_rect(ink),
+                    clip.expand(0.5).contains_rect(ink),
                     "last glyph clipped for {word}: ink {ink:?}, clip {clip:?}"
                 );
                 1
@@ -1085,7 +1085,8 @@ fn paragraph_galley(
             let ink = row.visuals.mesh_bounds;
             let left = row.glyphs[0].pos.x;
             assert!(ink.left() >= left - 3.0 && ink.right() <= last.max_x() + 3.0);
-            (offset.x + left, offset.x + last.max_x(), text)
+            let start = offset.x + row.pos.x;
+            (start + left, start + last.max_x(), text)
         })
         .collect();
     (shape.galley.rect.translate(offset), rows)

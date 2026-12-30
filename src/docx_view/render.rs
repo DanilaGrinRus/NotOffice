@@ -73,7 +73,7 @@ fn text_format(
 ) -> TextFormat {
     let (family, italics) = family(ctx, document_face(options.fonts, font), format);
     let font_id = egui::FontId::new(points * PIXELS_PER_POINT * options.zoom, family);
-    let natural = ctx.fonts(|fonts| fonts.row_height(&font_id));
+    let natural = ctx.fonts_mut(|fonts| fonts.row_height(&font_id));
     let color = color(rgb);
     let line = |enabled| {
         if enabled {
@@ -95,11 +95,17 @@ fn text_format(
 
 /// Move glyphs horizontally, together with everything already tessellated for
 /// them: egui positions the caret from glyphs but paints from the mesh.
-fn shift_row(row: &mut egui::epaint::text::Row, shifts: &[f32]) {
-    debug_assert_eq!(row.glyphs.len(), shifts.len());
+fn shift_row(placed: &mut egui::epaint::text::PlacedRow, shifts: &[f32]) {
+    debug_assert_eq!(placed.glyphs.len(), shifts.len());
     let (Some(first), Some(last)) = (shifts.first().copied(), shifts.last().copied()) else {
         return;
     };
+    // The row as a whole takes the first shift, its glyphs only the rest.
+    placed.pos.x += first;
+    if shifts.iter().all(|shift| *shift == first) {
+        return;
+    }
+    let row = Arc::make_mut(&mut placed.row);
     let starts: Vec<f32> = row.glyphs.iter().map(|glyph| glyph.pos.x).collect();
     let glyph_vertices = row.visuals.glyph_vertex_range.clone();
     // Underlines and highlights are not tied to a glyph: follow the glyph they
@@ -107,22 +113,19 @@ fn shift_row(row: &mut egui::epaint::text::Row, shifts: &[f32]) {
     for (index, vertex) in row.visuals.mesh.vertices.iter_mut().enumerate() {
         if !glyph_vertices.contains(&index) {
             let glyph = starts.partition_point(|start| *start <= vertex.pos.x + 0.01);
-            vertex.pos.x += shifts[glyph.saturating_sub(1)];
+            vertex.pos.x += shifts[glyph.saturating_sub(1)] - first;
         }
     }
-    let mut vertex = glyph_vertices.start;
     for (glyph, shift) in row.glyphs.iter_mut().zip(shifts) {
-        glyph.pos.x += shift;
+        glyph.pos.x += shift - first;
         if !glyph.uv_rect.is_nothing() {
-            let end = (vertex + 4).min(glyph_vertices.end);
-            for vertex in &mut row.visuals.mesh.vertices[vertex..end] {
-                vertex.pos.x += shift;
+            let start = glyph.first_vertex as usize;
+            for vertex in &mut row.visuals.mesh.vertices[start..start + 4] {
+                vertex.pos.x += shift - first;
             }
-            vertex = end;
         }
     }
-    row.rect.min.x += first;
-    row.rect.max.x += last;
+    row.size.x += last - first;
     row.visuals.mesh_bounds = row.visuals.mesh.calc_bounds();
 }
 
@@ -162,14 +165,14 @@ fn align_rows(
                 _ => 0.0,
             } + hanging;
             if row.glyphs.is_empty() {
-                row.rect = row.rect.translate(egui::vec2(round(shift), 0.0));
+                row.pos.x += round(shift);
             } else {
                 let shifts = vec![round(shift); row.glyphs.len()];
                 shift_row(row, &shifts);
             }
             continue;
         };
-        let row_end = last_glyph.pos.x + last_glyph.size.x;
+        let row_end = last_glyph.pos.x + last_glyph.size().x;
         let free = (geometry.wrap_width() - row_end).max(0.0);
         let mut shifts = Vec::with_capacity(row.glyphs.len());
         let mut shift = hanging;
@@ -213,7 +216,7 @@ fn align_rows(
                         let step = tabs.last().copied().unwrap_or(48.0).max(1.0);
                         ((start + 1.0) / step).ceil() * step
                     });
-                let extra = stop - start - glyph.size.x;
+                let extra = stop - start - glyph.size().x;
                 // A stop that would push text off the page is ignored.
                 if extra <= tab_space {
                     shift += extra;
@@ -226,11 +229,11 @@ fn align_rows(
     galley.rect = galley
         .rows
         .iter()
-        .fold(egui::Rect::NOTHING, |rect, row| rect.union(row.rect));
+        .fold(egui::Rect::NOTHING, |rect, row| rect.union(row.rect()));
     galley.rect.min.x = 0.0;
     galley.rect.max.x = galley.rect.max.x.max(geometry.width);
     galley.mesh_bounds = galley.rows.iter().fold(egui::Rect::NOTHING, |rect, row| {
-        rect.union(row.visuals.mesh_bounds)
+        rect.union(row.visuals.mesh_bounds.translate(row.pos.to_vec2()))
     });
     Arc::new(galley)
 }
@@ -288,7 +291,7 @@ fn render_paragraph_contents(
     let label = paragraph.layout.label.as_ref().map(|label| {
         let mut job = LayoutJob::default();
         job.append(label, 0.0, mark_format.clone());
-        ui.fonts(|fonts| fonts.layout_job(job))
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
     });
     // The label sits in the hanging space; a longer one pushes the text away.
     let label_offset =
@@ -345,7 +348,8 @@ fn render_paragraph_contents(
     let had_focus = ui.memory(|memory| memory.has_focus(id));
     let render: &ParagraphRenderOptions<'_> = options;
     let source: &Paragraph = paragraph;
-    let mut layouter = |ui: &egui::Ui, text: &str, _wrap_width: f32| {
+    let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap_width: f32| {
+        let text = text.as_str();
         // While typing, egui lays out the new text before the model has it.
         let edited = (text != original).then(|| {
             let mut edited = source.clone();
@@ -400,7 +404,7 @@ fn render_paragraph_contents(
                 }
             }
         }
-        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
         align_rows(
             galley,
             &geometry,
@@ -438,10 +442,8 @@ fn render_paragraph_contents(
     if response.double_clicked() {
         if let Some(pointer) = response.interact_pointer_pos() {
             let cursor = output.galley.cursor_from_pos(pointer - output.galley_pos);
-            let (start, end) = liteoffice::text_document::TextDocument::unicode_word_range(
-                &text,
-                cursor.ccursor.index,
-            );
+            let (start, end) =
+                liteoffice::text_document::TextDocument::unicode_word_range(&text, cursor.index);
             let mut state = output.state.clone();
             state.cursor.set_char_range(Some(CCursorRange::two(
                 CCursor::new(start),
@@ -464,7 +466,7 @@ fn render_paragraph_contents(
             paragraph: paragraph_index,
             offset,
         };
-        let now = range.as_ccursor_range();
+        let now = range;
         let pressed = response.is_pointer_button_down_on()
             && ui.input(|input| input.pointer.primary_pressed());
         // Only the user's own caret movement replaces the selection: otherwise
@@ -489,7 +491,7 @@ fn render_paragraph_contents(
             ui.ctx().request_repaint();
         }
         if let Some(before) = before.filter(|_| had_focus && text == original) {
-            let caret = output.galley.from_ccursor(before.primary);
+            let caret = output.galley.layout_from_cursor(before.primary);
             let last_row = output.galley.rows.len().saturating_sub(1);
             let length = original.chars().count();
             let step = ui.input(|input| {
@@ -497,9 +499,9 @@ fn render_paragraph_contents(
                 let plain = !input.modifiers.command && !input.modifiers.alt;
                 if !plain {
                     None
-                } else if pressed(egui::Key::ArrowDown) && caret.rcursor.row == last_row {
+                } else if pressed(egui::Key::ArrowDown) && caret.row == last_row {
                     Some(Step::Down)
-                } else if pressed(egui::Key::ArrowUp) && caret.rcursor.row == 0 {
+                } else if pressed(egui::Key::ArrowUp) && caret.row == 0 {
                     Some(Step::Up)
                 } else if pressed(egui::Key::ArrowRight) && before.primary.index >= length {
                     Some(Step::Right)
@@ -510,7 +512,7 @@ fn render_paragraph_contents(
                 }
             });
             if let Some(step) = step {
-                let x = output.galley.pos_from_cursor(&caret).center().x;
+                let x = output.galley.pos_from_cursor(before.primary).center().x;
                 *options.leave = Some(Leave {
                     paragraph: paragraph_index,
                     step,
@@ -522,10 +524,8 @@ fn render_paragraph_contents(
     }
     if let Some(hit) = active.filter(|_| options.scroll_to_match) {
         let start = original.get(..hit.start).unwrap_or_default();
-        let cursor = output
-            .galley
-            .from_ccursor(CCursor::new(start.chars().count()));
-        let rect = output.galley.pos_from_cursor(&cursor);
+        let cursor = CCursor::new(start.chars().count());
+        let rect = output.galley.pos_from_cursor(cursor);
         ui.scroll_to_rect(
             rect.translate(output.galley_pos.to_vec2()),
             Some(egui::Align::Center),
@@ -538,7 +538,7 @@ fn render_paragraph_contents(
         let cursor = output
             .cursor_range
             .map_or_else(Default::default, |range| range.primary);
-        let caret = output.galley.pos_from_cursor(&cursor);
+        let caret = output.galley.pos_from_cursor(cursor);
         ui.scroll_to_rect(caret.translate(output.galley_pos.to_vec2()), None);
     }
 }
@@ -603,7 +603,7 @@ pub(crate) fn render_table_row(
                 egui::vec2(*cell_width, row_height),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(egui::Color32::from_gray(250))
                         .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(190)))
                         .inner_margin(4.0 * options.zoom)
