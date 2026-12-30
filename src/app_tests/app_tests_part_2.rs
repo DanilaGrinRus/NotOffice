@@ -1491,7 +1491,7 @@ fn dragging_selects_across_paragraphs_and_keys_act_on_the_selection() {
     // Typing replaces the selection and continues in the same place.
     screen.type_text("Новое");
     let texts: Vec<_> = screen.model().paragraphs.iter().map(|p| p.text()).collect();
-    assert_eq!(texts, ["Новое", "", "", "Ячейка"]);
+    assert_eq!(texts, ["Новое", "Ячейка"]);
     screen.app.undo();
     screen.app.undo();
     assert_eq!(screen.model().paragraphs[2].text(), "Второй крупный");
@@ -1531,17 +1531,24 @@ fn arrows_walk_through_paragraphs_and_typing_is_one_undo_step() {
     screen.click(first.center());
     let head = |screen: &Screen| screen.app.docx_selection.unwrap().head;
     screen.key(egui::Key::ArrowDown, Default::default());
-    assert_eq!(head(&screen).paragraph, 2, "the empty paragraph is skipped");
+    assert_eq!(head(&screen).paragraph, 1, "the empty paragraph too");
+    screen.key(egui::Key::ArrowDown, Default::default());
+    assert_eq!(head(&screen).paragraph, 2);
     screen.key(egui::Key::Home, Default::default());
+    let at = |paragraph, offset| DocPosition { paragraph, offset };
     screen.key(egui::Key::ArrowLeft, Default::default());
-    assert_eq!(head(&screen), DocPosition { paragraph: 0, offset: 12 });
+    assert_eq!(head(&screen), at(1, 0));
+    screen.key(egui::Key::ArrowLeft, Default::default());
+    assert_eq!(head(&screen), at(0, 12));
     screen.key(egui::Key::ArrowRight, Default::default());
-    assert_eq!(head(&screen), DocPosition { paragraph: 2, offset: 0 });
+    screen.key(egui::Key::ArrowRight, Default::default());
+    assert_eq!(head(&screen), at(2, 0));
+    screen.key(egui::Key::ArrowUp, egui::Modifiers::SHIFT);
     screen.key(egui::Key::ArrowUp, egui::Modifiers::SHIFT);
     assert_eq!(head(&screen).paragraph, 0);
     assert!(screen.app.docx_selection.unwrap().spans);
     screen.key(egui::Key::ArrowRight, Default::default());
-    assert_eq!(head(&screen), DocPosition { paragraph: 2, offset: 0 });
+    assert_eq!(head(&screen), at(2, 0));
     screen.type_text("Слово другое");
     assert!(screen.model().paragraphs[2].text().starts_with("Слово другоеВторой"));
     assert_eq!(screen.app.undo_stack.len(), 3, "word, space, word");
@@ -1679,4 +1686,110 @@ fn deleting_a_row_that_only_has_colour_can_be_undone() {
     assert!(book.set_selection_fill(Some([1, 2, 3])));
     assert!(book.delete_selected_row_or_column());
     assert!(book.formats.is_empty());
+}
+
+#[test]
+fn enter_backspace_and_delete_work_with_paragraphs() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut screen = two_paragraph_screen(folder.path());
+    let texts = |screen: &Screen| -> Vec<String> {
+        screen.model().paragraphs.iter().map(|p| p.text()).collect()
+    };
+    let original = texts(&screen);
+    let first = screen.find("Первый абзац");
+    screen.click(first.center());
+    screen.key(egui::Key::End, Default::default());
+    screen.key(egui::Key::Enter, Default::default());
+    screen.type_text("Новый");
+    assert_eq!(texts(&screen)[..3], ["Первый абзац", "Новый", ""]);
+    assert_eq!(screen.model().paragraphs.len(), 5);
+    // Down into the empty line of the source, which now accepts text too.
+    screen.key(egui::Key::ArrowDown, Default::default());
+    screen.type_text("Пусто");
+    assert_eq!(texts(&screen)[2], "Пусто");
+    let saved = folder.path().join("saved.docx");
+    assert!(screen.app.save_document_to(saved.clone()));
+    assert_eq!(
+        DocxPackage::open(&saved).unwrap().model.paragraphs[1].text(),
+        "Новый"
+    );
+    screen.key(egui::Key::Home, Default::default());
+    screen.key(egui::Key::Backspace, Default::default());
+    assert_eq!(texts(&screen)[1], "НовыйПусто");
+    // The caret stands at the joint.
+    screen.type_text("-");
+    assert_eq!(texts(&screen)[1], "Новый-Пусто");
+    screen.key(egui::Key::End, Default::default());
+    screen.key(egui::Key::Delete, Default::default());
+    assert_eq!(texts(&screen)[1], "Новый-ПустоВторой крупный");
+    // A line break inside the paragraph is still available.
+    screen.key(egui::Key::Enter, egui::Modifiers::SHIFT);
+    assert!(texts(&screen)[1].contains("Пусто\n"));
+    assert_eq!(screen.model().paragraphs.len(), 3);
+    for _ in 0..20 {
+        screen.key(egui::Key::Z, COMMAND);
+    }
+    assert_eq!(texts(&screen), original);
+    assert!(!screen.app.is_dirty() || screen.app.opened_path.as_deref() == Some(&saved));
+}
+
+#[test]
+fn keys_pressed_within_one_frame_keep_their_order() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut screen = two_paragraph_screen(folder.path());
+    let first = screen.find("Первый абзац");
+    screen.click(first.center());
+    screen.key(egui::Key::End, Default::default());
+    let enter = egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    screen.frame(vec![
+        egui::Event::Text("а".into()),
+        enter,
+        egui::Event::Text("б".into()),
+    ]);
+    screen.frame(vec![]);
+    assert_eq!(screen.model().paragraphs[0].text(), "Первый абзаца");
+    assert_eq!(screen.model().paragraphs[1].text(), "б");
+    screen.frame(vec![egui::Event::Paste("в\r\nг".into())]);
+    assert_eq!(screen.model().paragraphs[1].text(), "бв");
+    assert_eq!(screen.model().paragraphs[2].text(), "г");
+}
+
+#[test]
+fn enter_continues_and_ends_a_typed_list() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut screen = two_paragraph_screen(folder.path());
+    let first = screen.find("Первый абзац");
+    screen.click(first.center());
+    screen.app.toggle_docx_list(true);
+    screen.key(egui::Key::End, Default::default());
+    screen.key(egui::Key::Enter, Default::default());
+    screen.type_text("Ещё");
+    assert_eq!(screen.model().paragraphs[1].text(), "2. Ещё");
+    screen.key(egui::Key::Enter, Default::default());
+    assert_eq!(screen.model().paragraphs[2].text(), "3. ");
+    screen.key(egui::Key::Enter, Default::default());
+    assert_eq!(screen.model().paragraphs[2].text(), "");
+    assert_eq!(screen.model().paragraphs.len(), 6);
+}
+
+#[test]
+fn images_follow_paragraph_edits_and_undo() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("image.docx");
+    write_print_fixture(&path);
+    let mut screen = Screen::open(&path);
+    let place = |screen: &Screen| screen.app.docx.as_ref().unwrap().images[0].paragraph_index;
+    let before = place(&screen);
+    let text = screen.find("Кириллица: Ёжик. PAGE-ONE");
+    screen.click(text.center());
+    screen.key(egui::Key::Enter, Default::default());
+    assert_eq!(place(&screen), before + 1);
+    screen.app.undo();
+    assert_eq!(place(&screen), before);
 }

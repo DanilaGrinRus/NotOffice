@@ -1492,96 +1492,62 @@ impl NotOfficeApp {
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
             self.select_all_docx();
         }
-        let Some(selection) = self
-            .docx_selection
-            .filter(|selection| selection.spans && !selection.is_empty())
-        else {
+        let (Some(package), Some(selection)) = (self.docx.as_ref(), self.docx_selection) else {
             return;
         };
-        let model = &self.docx.as_ref().expect("checked above").model;
-        let (start, end) = selection.range();
-        // The focused editor sees only its own paragraph, so the document takes
-        // these events before it is drawn.
-        let mut copy = false;
-        let mut replacement: Option<String> = None;
-        let mut moved: Option<(DocPosition, bool)> = None;
-        ctx.input_mut(|input| {
-            input.events.retain(|event| {
-                match event {
-                    egui::Event::Copy => copy = true,
-                    egui::Event::Cut => {
-                        copy = true;
-                        replacement = Some(String::new());
-                    }
-                    egui::Event::Paste(text) | egui::Event::Text(text) => {
-                        replacement.get_or_insert_with(String::new).push_str(text)
-                    }
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if !modifiers.alt => match key {
-                        egui::Key::Delete | egui::Key::Backspace => {
-                            replacement = Some(String::new())
-                        }
-                        egui::Key::Enter => replacement = Some("\n".into()),
-                        egui::Key::ArrowLeft | egui::Key::ArrowUp if !modifiers.shift => {
-                            moved = Some((start, false))
-                        }
-                        egui::Key::ArrowRight | egui::Key::ArrowDown if !modifiers.shift => {
-                            moved = Some((end, false))
-                        }
-                        egui::Key::ArrowLeft => {
-                            moved = Some((step_position(model, selection.head, false), true))
-                        }
-                        egui::Key::ArrowRight => {
-                            moved = Some((step_position(model, selection.head, true), true))
-                        }
-                        egui::Key::ArrowUp => {
-                            let paragraph = selection.head.paragraph.saturating_sub(1);
-                            let offset = selection.head.offset;
-                            moved = Some((DocPosition { paragraph, offset }, true))
-                        }
-                        egui::Key::ArrowDown => {
-                            let last = model.paragraphs.len().saturating_sub(1);
-                            let paragraph = (selection.head.paragraph + 1).min(last);
-                            let offset = selection.head.offset;
-                            moved = Some((DocPosition { paragraph, offset }, true))
-                        }
-                        _ => return true,
-                    },
-                    _ => return true,
-                }
-                false
-            })
-        });
-        if copy {
-            ctx.copy_text(model.range_text(start, end));
+        let model = &package.model;
+        let selection = selection.clamped(model);
+        // Keys belong to the document only while its own editor has the focus.
+        let spans = selection.spans && !selection.is_empty();
+        let in_editor = model
+            .paragraphs
+            .get(selection.head.paragraph)
+            .is_some_and(|paragraph| {
+                let id = docx_editor_id(self.docx_editor_generation, paragraph.key);
+                ctx.memory(|memory| memory.has_focus(id))
+            });
+        if !spans && !in_editor {
+            return;
         }
-        if let Some(text) = replacement {
-            let package = self.docx.as_mut().expect("checked above");
-            let before = package.model.clone();
-            let caret = package.model.replace_range(start, end, &text);
+        // One paragraph is edited by its own editor. What touches a paragraph
+        // border happens here, together with everything else typed in the same
+        // frame so that the order of keys is kept.
+        let needed = spans
+            || ctx.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .any(|event| crosses_paragraph(event, model, &selection))
+            });
+        if !needed {
+            return;
+        }
+        let events = ctx.input_mut(|input| {
+            let (taken, kept) = std::mem::take(&mut input.events)
+                .into_iter()
+                .partition::<Vec<_>, _>(is_editing_event);
+            input.events = kept;
+            taken
+        });
+        if events.is_empty() {
+            return;
+        }
+        let before = model.clone();
+        let mut selection = selection;
+        let mut copied = None;
+        let package = self.docx.as_mut().expect("checked above");
+        for event in &events {
+            selection = edit_docx(&mut package.model, selection, event, &mut copied);
+        }
+        if let Some(text) = copied {
+            ctx.copy_text(text);
+        }
+        let changed = package.model != before;
+        self.docx_selection = Some(selection);
+        self.docx_refocus = !(selection.spans && !selection.is_empty());
+        if changed {
             self.record_docx_edit(before);
             self.docx_typing = None;
-            self.docx_selection = Some(DocxSelection::caret(caret));
-            self.docx_refocus = true;
-            self.status = tr!(
-                "Выделенный текст DOCX заменён; изображения и таблицы сохранены — доступна отмена",
-                "Selected DOCX text replaced; images/tables kept — Undo available"
-            )
-            .into();
-        } else if let Some((position, extend)) = moved {
-            self.docx_selection = Some(if extend {
-                DocxSelection {
-                    head: position,
-                    ..selection
-                }
-            } else {
-                self.docx_refocus = true;
-                DocxSelection::caret(position)
-            });
         }
     }
 
@@ -1707,17 +1673,12 @@ impl NotOfficeApp {
         {
             return;
         }
-        if let Some(fragment) = self.docx.as_ref().and_then(|package| {
-            package
-                .model
-                .paragraphs
-                .iter()
-                .flat_map(|paragraph| &paragraph.fragments)
-                .next()
-        }) {
-            ctx.memory_mut(|memory| {
-                memory.request_focus(docx_editor_id(self.docx_editor_generation, fragment.id))
-            });
+        if let Some(package) = self.docx.as_ref() {
+            let first = package.model.reading_order().first().copied().unwrap_or(0);
+            if let Some(paragraph) = package.model.paragraphs.get(first) {
+                let id = docx_editor_id(self.docx_editor_generation, paragraph.key);
+                ctx.memory_mut(|memory| memory.request_focus(id));
+            }
         }
     }
 
@@ -3009,6 +2970,7 @@ impl NotOfficeApp {
         self.search_dirty = true;
         self.redo_stack.clear();
         let typed = typed_letter(&before, &package.model);
+        self.docx_structure_changed();
         let continues = typed.is_some() && typed == self.docx_typing;
         self.docx_typing = typed.map(|position| DocPosition {
             offset: position.offset + 1,
@@ -3016,6 +2978,17 @@ impl NotOfficeApp {
         });
         if !continues {
             push_bounded(&mut self.undo_stack, before);
+        }
+    }
+
+    /// Images and the selection refer to paragraphs by number.
+    fn docx_structure_changed(&mut self) {
+        if let Some(package) = self.docx.as_mut() {
+            package.sync_images();
+            let model = &package.model;
+            self.docx_selection = self
+                .docx_selection
+                .map(|selection| selection.clamped(model));
         }
     }
 
@@ -3028,6 +3001,10 @@ impl NotOfficeApp {
         let before = package.model.clone();
         let (start, end) = selection.range();
         let last = end.paragraph.min(package.model.paragraphs.len() - 1);
+        let start = DocPosition {
+            paragraph: start.paragraph.min(last),
+            ..start
+        };
         let paragraphs = &mut package.model.paragraphs[start.paragraph..=last];
         let several = paragraphs.len() > 1;
         let texts: Vec<Option<String>> = paragraphs
@@ -3161,6 +3138,8 @@ impl NotOfficeApp {
             if let Some(package) = self.docx.as_mut() {
                 self.redo_stack.push(package.model.clone());
                 package.model = previous;
+                self.docx_structure_changed();
+                self.docx_refocus = self.docx_selection.is_some_and(|s| !s.spans);
                 self.search_dirty = true;
                 self.status = tr!("Последняя правка DOCX отменена", "Undid last DOCX edit").into();
             }
@@ -3201,6 +3180,8 @@ impl NotOfficeApp {
             if let Some(package) = self.docx.as_mut() {
                 self.undo_stack.push(package.model.clone());
                 package.model = next;
+                self.docx_structure_changed();
+                self.docx_refocus = self.docx_selection.is_some_and(|s| !s.spans);
                 self.search_dirty = true;
                 self.status = tr!("Правка DOCX повторена", "Redid DOCX edit").into();
             }

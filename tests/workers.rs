@@ -94,3 +94,57 @@ fn saving_workers_write_the_destination() {
     assert_eq!(saved.model.cell_value(0, 0), "2.5");
     assert!(saved.formats[&(0, 0, 0)].bold);
 }
+
+#[test]
+fn new_paragraphs_are_saved_by_the_real_process() {
+    use liteoffice::docx::{DocPosition, DocxPackage};
+    let folder = tempfile::tempdir().unwrap();
+    let at = |name: &str| folder.path().join(name);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v03.docx");
+    let mut package = DocxPackage::open(&source).unwrap();
+    let count = package.model.paragraphs.len();
+    let index = package
+        .model
+        .paragraphs
+        .iter()
+        .position(|paragraph| paragraph.len_chars() > 4)
+        .unwrap();
+    let position = |offset| DocPosition {
+        paragraph: index,
+        offset,
+    };
+    package
+        .model
+        .insert_paragraphs(position(2), position(2), "один\nдва\n");
+    // An empty paragraph gets typed text, which has no node in the source.
+    if let Some(empty) = package
+        .model
+        .paragraphs
+        .iter()
+        .position(|p| p.fragments.is_empty())
+    {
+        let start = DocPosition {
+            paragraph: empty,
+            offset: 0,
+        };
+        package.model.replace_range(start, start, "вписано");
+    }
+    let (package_bytes, xml, _) = package.worker_parts();
+    std::fs::write(at("package"), package_bytes).unwrap();
+    std::fs::write(at("xml"), xml).unwrap();
+    let data = serde_json::json!({
+        "source": source,
+        "model": package.model,
+        "imported_legacy": false,
+    });
+    std::fs::write(at("data"), data.to_string()).unwrap();
+    let (code, output) = run(
+        "--docx-save-worker",
+        &[&at("saved.docx"), &at("package"), &at("xml"), &at("data")],
+        &at("report"),
+    );
+    assert_eq!(code, Some(0), "{output}");
+    let saved = DocxPackage::open(at("saved.docx")).unwrap();
+    assert_eq!(saved.model.paragraphs.len(), count + 2);
+    assert!(saved.model.same_content(&package.model));
+}

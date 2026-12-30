@@ -128,7 +128,7 @@ impl RunProps {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ParaProps {
     style: Option<String>,
     alignment: Option<ParagraphAlignment>,
@@ -232,18 +232,28 @@ struct Style {
     run: RunProps,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Level {
     start: Option<u32>,
     format: String,
     text: String,
+    /// Only needed while the document is parsed.
+    #[serde(skip)]
     paragraph: ParaProps,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Numbering {
     abstract_id: i32,
     start_overrides: HashMap<usize, u32>,
+}
+
+/// List definitions of numbering.xml, kept with the model so that numbers
+/// follow when paragraphs are added or removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Lists {
+    levels: HashMap<i32, Vec<Level>>,
+    numbering: HashMap<i32, Numbering>,
 }
 
 /// Formatting context of one package. The default value describes a package
@@ -257,8 +267,7 @@ pub(crate) struct StyleSheet {
     styles: HashMap<String, Style>,
     major_font: Option<String>,
     minor_font: Option<String>,
-    levels: HashMap<i32, Vec<Level>>,
-    numbering: HashMap<i32, Numbering>,
+    pub(crate) lists: Lists,
 }
 
 /// Malformed optional parts must never block opening the document text, so the
@@ -377,14 +386,14 @@ impl StyleSheet {
                     abstract_id = number(e, b"w:abstractNumId");
                     num_id = None;
                     if let Some(id) = abstract_id {
-                        self.levels.insert(id, vec![Level::default(); LEVELS]);
+                        self.lists.levels.insert(id, vec![Level::default(); LEVELS]);
                     }
                 }
                 b"w:num" => {
                     abstract_id = None;
                     num_id = number(e, b"w:numId");
                     if let Some(id) = num_id {
-                        self.numbering.insert(id, Numbering::default());
+                        self.lists.numbering.insert(id, Numbering::default());
                     }
                 }
                 b"w:lvl" | b"w:lvlOverride" => {
@@ -393,7 +402,8 @@ impl StyleSheet {
                         .clamp(0, LEVELS as i32 - 1) as usize;
                 }
                 name => {
-                    if let Some(numbering) = num_id.and_then(|id| self.numbering.get_mut(&id)) {
+                    if let Some(numbering) = num_id.and_then(|id| self.lists.numbering.get_mut(&id))
+                    {
                         if name == b"w:abstractNumId" {
                             numbering.abstract_id = number(e, b"w:val").unwrap_or(-1);
                         } else if name == b"w:startOverride" {
@@ -404,7 +414,7 @@ impl StyleSheet {
                         return;
                     }
                     let Some(target) = abstract_id
-                        .and_then(|id| self.levels.get_mut(&id))
+                        .and_then(|id| self.lists.levels.get_mut(&id))
                         .and_then(|levels| levels.get_mut(level))
                     else {
                         return;
@@ -494,7 +504,6 @@ impl StyleSheet {
         &self,
         direct: &ParaProps,
         mark: &RunProps,
-        counters: &mut ListCounters,
         fonts: &mut Vec<String>,
     ) -> (ParagraphAlignment, ParagraphLayout, ContextualStyle) {
         let mut from_styles = ParaProps::default();
@@ -508,8 +517,8 @@ impl StyleSheet {
             .unwrap_or(0)
             .clamp(0, LEVELS as i32 - 1) as usize;
         let level = num_id
-            .and_then(|id| self.numbering.get(&id))
-            .and_then(|numbering| self.levels.get(&numbering.abstract_id))
+            .and_then(|id| self.lists.numbering.get(&id))
+            .and_then(|numbering| self.lists.levels.get(&numbering.abstract_id))
             .and_then(|levels| levels.get(level_index));
         let mut props = self.default_paragraph.clone();
         // Indents of a list applied directly win over the style; a list that
@@ -537,7 +546,9 @@ impl StyleSheet {
             line: props.line.unwrap_or(0).max(0) as u32,
             line_rule: props.line_rule.unwrap_or_default(),
             page_break_before: props.page_break_before.unwrap_or(false),
-            label: num_id.and_then(|id| self.label(id, level_index, counters)),
+            label: None,
+            list: num_id.map(|id| (id, level_index)),
+            contextual: props.contextual.unwrap_or(false),
             tabs: props.tab_stops(),
             mark: RunStyle {
                 size: mark.size.or(mark_style.size),
@@ -550,8 +561,19 @@ impl StyleSheet {
         };
         (props.alignment.unwrap_or_default(), layout, contextual)
     }
+}
 
-    fn label(&self, num_id: i32, level: usize, counters: &mut ListCounters) -> Option<String> {
+impl Lists {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.numbering.is_empty()
+    }
+
+    pub(crate) fn label(
+        &self,
+        num_id: i32,
+        level: usize,
+        counters: &mut ListCounters,
+    ) -> Option<String> {
         let numbering = self.numbering.get(&num_id)?;
         let levels = self.levels.get(&numbering.abstract_id)?;
         let start = |index: usize| {
@@ -703,7 +725,7 @@ mod tests {
         let xml = br#"<w:numbering><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2."/></w:lvl></w:abstractNum><w:num w:numId="7"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#;
         let sheet = StyleSheet::from_parts(None, None, Some(xml));
         let mut counters = ListCounters::default();
-        let mut next = |level| sheet.label(7, level, &mut counters).unwrap();
+        let mut next = |level| sheet.lists.label(7, level, &mut counters).unwrap();
         assert_eq!(next(0), "1.");
         assert_eq!(next(1), "1.1.");
         assert_eq!(next(1), "1.2.");

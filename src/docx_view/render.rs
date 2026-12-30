@@ -52,8 +52,8 @@ pub(crate) struct ParagraphRenderOptions<'a> {
     pub(crate) reveal_focused: bool,
 }
 
-pub(crate) fn docx_editor_id(generation: u64, fragment_id: usize) -> egui::Id {
-    egui::Id::new(("liteoffice-docx-text", generation, fragment_id))
+pub(crate) fn docx_editor_id(generation: u64, paragraph_key: usize) -> egui::Id {
+    egui::Id::new(("liteoffice-docx-text", generation, paragraph_key))
 }
 
 fn color(rgb: Option<[u8; 3]>) -> egui::Color32 {
@@ -242,12 +242,7 @@ pub(crate) fn block_has_editor(
     generation: u64,
     id: egui::Id,
 ) -> bool {
-    let matches = |index: &usize| {
-        model.paragraphs[*index]
-            .fragments
-            .first()
-            .is_some_and(|fragment| docx_editor_id(generation, fragment.id) == id)
-    };
+    let matches = |index: &usize| docx_editor_id(generation, model.paragraphs[*index].key) == id;
     match block {
         FlowBlock::Paragraph(index) => matches(index),
         FlowBlock::TableRow { row, .. } => row.cells.iter().flatten().any(matches),
@@ -290,10 +285,9 @@ fn render_paragraph_contents(
         mark.format,
         mark.color,
     );
-    let mark_height = mark_format.line_height.unwrap_or(0.0);
     let label = paragraph.layout.label.as_ref().map(|label| {
         let mut job = LayoutJob::default();
-        job.append(label, 0.0, mark_format);
+        job.append(label, 0.0, mark_format.clone());
         ui.fonts(|fonts| fonts.layout_job(job))
     });
     // The label sits in the hanging space; a longer one pushes the text away.
@@ -311,11 +305,6 @@ fn render_paragraph_contents(
         let position = origin + egui::vec2(geometry.left + label_offset, 0.0);
         ui.painter().galley(position, label, egui::Color32::BLACK);
     }
-    if paragraph.fragments.is_empty() {
-        ui.allocate_space(egui::vec2(options.content_width, mark_height));
-        return;
-    }
-
     let original = paragraph.text();
     let matches = search::ranges(&original, options.query, search::MAX_HITS);
     let active = options
@@ -323,7 +312,7 @@ fn render_paragraph_contents(
         .as_ref()
         .filter(|hit| hit.target == SearchTarget::DocxParagraph(paragraph_index))
         .map(|hit| hit.bytes.clone());
-    let id = docx_editor_id(options.editor_generation, paragraph.fragments[0].id);
+    let id = docx_editor_id(options.editor_generation, paragraph.key);
     let focus_now = *options.focus_pending && ui.is_enabled() && ui.input(|input| input.focused);
     if focus_now {
         // Focus before processing Text events, not after drawing.
@@ -389,7 +378,10 @@ fn render_paragraph_contents(
         if edited.is_some() && shown.is_none() {
             // Pasted control characters are dropped by the model; keep this
             // single frame consistent with the editor's own buffer.
-            append(text, format_of(&source.fragments[0]));
+            let format = source.fragments.first().map(format_of);
+            append(text, format.unwrap_or_else(|| mark_format.clone()));
+        } else if text.is_empty() && source.fragments.is_empty() {
+            append(text, mark_format.clone());
         } else {
             for fragment in &shown.unwrap_or(source).fragments {
                 let format = format_of(fragment);
@@ -459,18 +451,6 @@ fn render_paragraph_contents(
         }
     }
     if text != original {
-        // Deleting back to a line end must not bring the list prefix back.
-        if text.len() > original.len() && text.ends_with('\n') {
-            if let Some(prefix) = next_list_prefix(&text) {
-                text.push_str(&prefix);
-                if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
-                    let end = CCursor::new(text.chars().count());
-                    state.cursor.set_char_range(Some(CCursorRange::one(end)));
-                    state.store(ui.ctx(), id);
-                    ui.memory_mut(|memory| memory.request_focus(id));
-                }
-            }
-        }
         paragraph.set_text(&text);
     }
     options.hits.push(ParagraphHit {
@@ -652,28 +632,6 @@ pub(crate) fn render_table_row(
     });
     options.content_width = page_content_width;
 }
-fn next_list_prefix(text: &str) -> Option<String> {
-    let body = text.strip_suffix('\n')?;
-    let line = body.rsplit('\n').next().unwrap_or(body);
-    let trimmed = line.trim_start();
-    if trimmed == "• " || trimmed == "- " {
-        return None;
-    }
-    if trimmed.starts_with("• ") || trimmed.starts_with("- ") {
-        return Some("• ".to_owned());
-    }
-    let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits > 0 && trimmed[digits..].starts_with(". ") {
-        let current = trimmed[..digits].parse::<u32>().ok()?;
-        let rest = &trimmed[digits + 2..];
-        if rest.is_empty() {
-            return None;
-        }
-        return Some(format!("{}. ", current.saturating_add(1)));
-    }
-    None
-}
-
 #[cfg(test)]
 mod word_tests {
     use liteoffice::text_document::TextDocument;

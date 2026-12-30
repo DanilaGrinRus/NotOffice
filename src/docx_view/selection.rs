@@ -34,6 +34,25 @@ impl DocxSelection {
         }
     }
 
+    /// Keep the positions valid after the document changed under them.
+    pub(crate) fn clamped(self, model: &DocumentModel) -> Self {
+        let clamp = |position: DocPosition| {
+            let paragraph = position
+                .paragraph
+                .min(model.paragraphs.len().saturating_sub(1));
+            let length = model.paragraphs.get(paragraph).map_or(0, |p| p.len_chars());
+            DocPosition {
+                paragraph,
+                offset: position.offset.min(length),
+            }
+        };
+        Self {
+            anchor: clamp(self.anchor),
+            head: clamp(self.head),
+            ..self
+        }
+    }
+
     pub(crate) fn range(&self) -> (DocPosition, DocPosition) {
         (self.anchor.min(self.head), self.anchor.max(self.head))
     }
@@ -115,14 +134,10 @@ pub(crate) fn place_caret(
     anchor: usize,
     head: DocPosition,
 ) {
-    let Some(fragment) = model
-        .paragraphs
-        .get(head.paragraph)
-        .and_then(|paragraph| paragraph.fragments.first())
-    else {
+    let Some(paragraph) = model.paragraphs.get(head.paragraph) else {
         return;
     };
-    let id = docx_editor_id(generation, fragment.id);
+    let id = docx_editor_id(generation, paragraph.key);
     let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
     state.cursor.set_char_range(Some(CCursorRange::two(
         CCursor::new(anchor),
@@ -149,18 +164,19 @@ pub(crate) struct Leave {
     pub(crate) extend: bool,
 }
 
-/// Where the caret lands in the neighbouring paragraph that has text.
+/// Where the caret lands in the neighbouring paragraph.
 pub(crate) fn enter_neighbour(
     model: &DocumentModel,
     hits: &[ParagraphHit],
     leave: Leave,
 ) -> Option<DocPosition> {
-    let has_text = |index: &usize| !model.paragraphs[*index].fragments.is_empty();
     let forward = matches!(leave.step, Step::Down | Step::Right);
-    let paragraph = if forward {
-        (leave.paragraph + 1..model.paragraphs.len()).find(has_text)?
+    let order = model.reading_order();
+    let at = order.iter().position(|index| *index == leave.paragraph)?;
+    let paragraph = *if forward {
+        order.get(at + 1)?
     } else {
-        (0..leave.paragraph).rev().find(has_text)?
+        order[..at].last()?
     };
     let length = model.paragraphs[paragraph].len_chars();
     let hit = hits.iter().find(|hit| hit.paragraph == paragraph);

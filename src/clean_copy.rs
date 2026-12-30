@@ -807,6 +807,7 @@ mod tests {
             ..Default::default()
         };
         let images = vec![DocxImage {
+            anchor: None,
             bytes: b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec(),
             paragraph_index: 0,
             extent_emu: None,

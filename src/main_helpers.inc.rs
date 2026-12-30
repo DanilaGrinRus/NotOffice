@@ -123,6 +123,169 @@ fn step_position(model: &DocumentModel, at: DocPosition, forward: bool) -> DocPo
     }
 }
 
+fn is_editing_event(event: &egui::Event) -> bool {
+    match event {
+        egui::Event::Copy
+        | egui::Event::Cut
+        | egui::Event::Paste(_)
+        | egui::Event::Text(_) => true,
+        egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } => {
+            !modifiers.alt
+                && matches!(
+                    key,
+                    egui::Key::Enter
+                        | egui::Key::Backspace
+                        | egui::Key::Delete
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight
+                        | egui::Key::ArrowUp
+                        | egui::Key::ArrowDown
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Whether an event creates or removes a paragraph border.
+fn crosses_paragraph(
+    event: &egui::Event,
+    model: &DocumentModel,
+    selection: &DocxSelection,
+) -> bool {
+    match event {
+        egui::Event::Paste(text) => text.contains(['\n', '\r']),
+        egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } if !modifiers.alt => match key {
+            egui::Key::Enter => !modifiers.command,
+            egui::Key::Backspace => selection.is_empty() && selection.head.offset == 0,
+            egui::Key::Delete => {
+                let length = model.paragraphs[selection.head.paragraph].len_chars();
+                selection.is_empty() && selection.head.offset >= length
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Apply one keyboard or clipboard event to the document.
+fn edit_docx(
+    model: &mut DocumentModel,
+    selection: DocxSelection,
+    event: &egui::Event,
+    copied: &mut Option<String>,
+) -> DocxSelection {
+    let (start, end) = selection.range();
+    let head = selection.head;
+    let caret = DocxSelection::caret;
+    let extend = |head| DocxSelection {
+        head,
+        spans: true,
+        ..selection
+    };
+    let vertical = |model: &DocumentModel, forward: bool| {
+        let order = model.reading_order();
+        let at = order.iter().position(|index| *index == head.paragraph);
+        let next = at.and_then(|at| {
+            if forward {
+                order.get(at + 1)
+            } else {
+                order[..at].last()
+            }
+        });
+        DocPosition {
+            paragraph: next.copied().unwrap_or(head.paragraph),
+            ..head
+        }
+    };
+    match event {
+        egui::Event::Copy | egui::Event::Cut if !selection.is_empty() => {
+            *copied = Some(model.range_text(start, end));
+            if matches!(event, egui::Event::Cut) {
+                return caret(model.replace_range(start, end, ""));
+            }
+        }
+        egui::Event::Text(text) if !matches!(text.as_str(), "\n" | "\r") => {
+            return caret(model.replace_range(start, end, text));
+        }
+        egui::Event::Paste(text) => return caret(model.insert_paragraphs(start, end, text)),
+        egui::Event::Key { key, modifiers, .. } => match key {
+            egui::Key::Enter if modifiers.shift => {
+                return caret(model.replace_range(start, end, "\n"));
+            }
+            egui::Key::Enter => return caret(start_paragraph(model, start, end)),
+            egui::Key::Backspace | egui::Key::Delete if !selection.is_empty() => {
+                return caret(model.replace_range(start, end, ""));
+            }
+            egui::Key::Backspace if head.offset == 0 => {
+                let joint = model
+                    .neighbour(head.paragraph, false)
+                    .and_then(|previous| model.join_paragraphs(previous, head.paragraph));
+                return caret(joint.unwrap_or(head));
+            }
+            egui::Key::Delete if head.offset >= model.paragraphs[head.paragraph].len_chars() => {
+                let joint = model
+                    .neighbour(head.paragraph, true)
+                    .and_then(|next| model.join_paragraphs(head.paragraph, next));
+                return caret(joint.unwrap_or(head));
+            }
+            egui::Key::Backspace => {
+                let previous = step_position(model, head, false);
+                return caret(model.replace_range(previous, head, ""));
+            }
+            egui::Key::Delete => {
+                let next = step_position(model, head, true);
+                return caret(model.replace_range(head, next, ""));
+            }
+            egui::Key::ArrowLeft if modifiers.shift => {
+                return extend(step_position(model, head, false));
+            }
+            egui::Key::ArrowRight if modifiers.shift => {
+                return extend(step_position(model, head, true));
+            }
+            egui::Key::ArrowUp if modifiers.shift => return extend(vertical(model, false)),
+            egui::Key::ArrowDown if modifiers.shift => return extend(vertical(model, true)),
+            egui::Key::ArrowLeft | egui::Key::ArrowUp => return caret(start),
+            egui::Key::ArrowRight | egui::Key::ArrowDown => return caret(end),
+            _ => {}
+        },
+        _ => {}
+    }
+    selection
+}
+
+/// Enter: a new paragraph. In a typed list the next item gets its marker, and
+/// an item left empty ends the list instead.
+fn start_paragraph(model: &mut DocumentModel, start: DocPosition, end: DocPosition) -> DocPosition {
+    let at = model.replace_range(start, end, "");
+    let text = model.paragraphs[at.paragraph].text();
+    let marker = list_prefix(&text).filter(|(prefix, _)| at.offset >= prefix.chars().count());
+    let Some((prefix, is_number)) = marker else {
+        return model.split_paragraph(at);
+    };
+    let from = DocPosition { offset: 0, ..at };
+    if prefix.len() == text.len() {
+        return model.replace_range(from, at, "");
+    }
+    let next = if is_number {
+        let number: u64 = prefix.trim_end_matches(". ").parse().unwrap_or(0);
+        format!("{}. ", number.saturating_add(1))
+    } else {
+        prefix.to_owned()
+    };
+    let caret = model.split_paragraph(at);
+    model.replace_range(caret, caret, &next)
+}
+
 /// Typed list marker at the start of a paragraph, and whether it is a number.
 fn list_prefix(text: &str) -> Option<(&str, bool)> {
     for marker in ["• ", "- "] {
