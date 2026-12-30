@@ -9,7 +9,7 @@ license = "MIT"
 name = "liteoffice"
 
 [dependencies]
-eframe = { version = "0.33", default-features = false, features = ["accesskit", "glow"] }
+eframe = { version = "0.33", default-features = false, features = ["glow"] }
 rfd = "0.18"
 quick-xml = "0.41"
 zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -19,6 +19,11 @@ encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+
+# Screen readers. On Linux their support still needs D-Bus packages that are no
+# longer maintained, so it is left out there.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+eframe = { version = "0.33", default-features = false, features = ["accesskit"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Data_Pdf", "Foundation", "Storage_Streams", "Win32_System_WinRT"] }
@@ -35,6 +40,7 @@ tempfile = "3.13"
 
 [patch.crates-io]
 ab_glyph = { path = "vendor/ab_glyph" }
+accesskit_unix = { path = "vendor/accesskit_unix" }
 webbrowser = { path = "vendor/webbrowser" }
 
 [profile.release]

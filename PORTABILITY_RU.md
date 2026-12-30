@@ -79,6 +79,8 @@ bash packaging/macos/build-macos.sh
   может отличаться от Windows;
 - системные диалоги — через `rfd`; на Linux нужен xdg-desktop-portal или
   GTK-окружение;
+- экранный диктор в Linux не поддерживается с 1.0.6: он требовал заброшенных
+  пакетов D-Bus; в macOS поддержка собирается;
 - путь данных на не-Windows — per-user, чтобы `.deb`/`.app` работали без
   записи в `/usr/bin` и `/Applications`.
 
