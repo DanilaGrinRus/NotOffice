@@ -626,56 +626,87 @@ impl SpreadsheetDocument {
         true
     }
 
-    pub fn set_selection_fill(&mut self, fill: Option<[u8; 3]>) -> bool {
-        if self.editor.is_none() {
-            return false;
-        }
+    /// Every selected cell: a row, a column, a range or the active cell.
+    fn selected_cells(&self) -> Vec<(usize, usize)> {
+        const MAX_SELECTED_CELLS: usize = 100_000;
         let Some(sheet) = self.selected_sheet() else {
-            return false;
+            return Vec::new();
         };
-        const MAX_FILL_CELLS: usize = 100_000;
-        let mut cells = Vec::new();
-        if let Some(row) = self.selection.row {
-            let columns = sheet.column_count.clamp(1, 16_384);
-            for column in 0..columns {
-                cells.push((row, column));
-                if cells.len() >= MAX_FILL_CELLS {
-                    break;
-                }
-            }
+        let (rows, columns) = if let Some(row) = self.selection.row {
+            (row..row + 1, 0..sheet.column_count.clamp(1, 16_384))
         } else if let Some(column) = self.selection.column {
-            let rows = sheet.row_count.clamp(1, 10_000);
-            for row in 0..rows {
-                cells.push((row, column));
-                if cells.len() >= MAX_FILL_CELLS {
-                    break;
-                }
-            }
+            (0..sheet.row_count.clamp(1, 10_000), column..column + 1)
         } else if let (Some(start), Some(end)) =
             (self.selection.range_start, self.selection.range_end)
         {
-            let top = start.0.min(end.0);
-            let bottom = start.0.max(end.0);
-            let left = start.1.min(end.1);
-            let right = start.1.max(end.1);
-            'cells: for row in top..=bottom {
-                for column in left..=right {
-                    cells.push((row, column));
-                    if cells.len() >= MAX_FILL_CELLS {
-                        break 'cells;
-                    }
-                }
-            }
-        } else if let Some(cell) = self.selected_cell {
-            cells.push(cell);
-        }
-        if cells.is_empty() {
+            (
+                start.0.min(end.0)..start.0.max(end.0) + 1,
+                start.1.min(end.1)..start.1.max(end.1) + 1,
+            )
+        } else if let Some((row, column)) = self.selected_cell {
+            (row..row + 1, column..column + 1)
+        } else {
+            return Vec::new();
+        };
+        rows.flat_map(|row| columns.clone().map(move |column| (row, column)))
+            .take(MAX_SELECTED_CELLS)
+            .collect()
+    }
+
+    pub fn select_all(&mut self) {
+        let Some(sheet) = self.selected_sheet() else {
+            return;
+        };
+        let end = (
+            sheet.row_count.saturating_sub(1),
+            sheet.column_count.saturating_sub(1),
+        );
+        self.selected_cell = (end == (0, 0)).then_some((0, 0));
+        self.selection = TableSelection {
+            range_start: Some((0, 0)),
+            range_end: Some(end),
+            ..Default::default()
+        };
+        self.focus_pending = false;
+    }
+
+    /// Change the look of the selected cells. Values and formulas stay.
+    fn format_selection(&mut self, change: impl Fn(&mut crate::workbook_edit::CellFormat)) -> bool {
+        let cells = self.selected_cells();
+        let Some(editor) = self.editor.as_mut().filter(|_| !cells.is_empty()) else {
             return false;
-        }
+        };
         for (row, column) in cells {
-            self.set_cell_fill(row, column, fill);
+            let key = (self.selected_sheet, row, column);
+            let mut format = editor.formats.get(&key).copied().unwrap_or_default();
+            change(&mut format);
+            editor.formats.insert(key, format);
+            self.formats.insert(key, format);
+            match format.fill {
+                Some(fill) => self.highlights.insert(key, fill),
+                None => self.highlights.remove(&key),
+            };
         }
         true
+    }
+
+    pub fn set_selection_fill(&mut self, fill: Option<[u8; 3]>) -> bool {
+        self.format_selection(|format| format.fill = fill)
+    }
+
+    /// Text typed by the user as it is stored. With a decimal comma, "2,5" is
+    /// the number 2.5; left as typed, Excel would get text.
+    fn literal_input(&self, text: String) -> String {
+        if self.decimal_separator != DecimalSeparator::Comma {
+            return text;
+        }
+        let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        match text.trim().trim_start_matches('-').split_once(',') {
+            Some((whole, fraction)) if digits(whole) && digits(fraction) => {
+                text.trim().replace(',', ".")
+            }
+            _ => text,
+        }
     }
 
     fn apply_clipboard_format(
@@ -715,174 +746,101 @@ impl SpreadsheetDocument {
         };
         let (top, bottom) = (start.0.min(end.0), start.0.max(end.0));
         let (left, right) = (start.1.min(end.1), start.1.max(end.1));
-        for row in top..=bottom {
-            for column in left..=right {
-                self.set_cell_text(row, column, String::new());
-            }
+        let sheet_index = self.selected_sheet;
+        let inside = |row: usize, column: usize| {
+            (top..=bottom).contains(&row) && (left..=right).contains(&column)
+        };
+        if let Some(sheet) = self.sheets.get_mut(sheet_index) {
+            sheet.cells.retain(|cell| !inside(cell.row, cell.column));
+        }
+        let keep = |key: &(usize, usize, usize)| key.0 != sheet_index || !inside(key.1, key.2);
+        self.formulas.retain(|key, _| keep(key));
+        if let Some(editor) = self.editor.as_mut() {
+            editor.formulas.retain(|key, _| keep(key));
         }
         true
     }
 
+    /// Insert an empty row above the selected one.
     pub fn insert_row_after_selected(&mut self) -> bool {
-        if self.editor.is_none() {
-            return false;
-        }
         let row = self
             .selection
             .row
             .or_else(|| self.selected_cell.map(|(row, _)| row))
             .unwrap_or(0);
-        let Some(sheet) = self.sheets.get_mut(self.selected_sheet) else {
-            return false;
-        };
-        for cell in &mut sheet.cells {
-            if cell.row >= row {
-                cell.row += 1;
-            }
-        }
-        sheet.row_count = sheet.row_count.saturating_add(1).min(1_048_576);
-        let selected_sheet = self.selected_sheet;
-        let mut moved = std::collections::BTreeMap::new();
-        for (key, formula) in std::mem::take(&mut self.formulas) {
-            let (sheet, formula_row, column) = key;
-            let formula_row = if sheet == selected_sheet && formula_row >= row {
-                formula_row + 1
-            } else {
-                formula_row
-            };
-            moved.insert((sheet, formula_row, column), formula);
-        }
-        self.formulas = moved;
-        for ((sheet, _, _), formula) in self.formulas.iter_mut() {
-            if *sheet == selected_sheet {
-                *formula = crate::table_formula::shift_references(formula, row + 1, 1, 0, 0);
-            }
-        }
-        if let Some(editor) = self.editor.as_mut() {
-            editor.formulas = self.formulas.clone();
-        }
-        let mut moved_formats = std::collections::BTreeMap::new();
-        for (key, format) in std::mem::take(&mut self.formats) {
-            let (sheet, format_row, column) = key;
-            let format_row = if sheet == selected_sheet && format_row >= row {
-                format_row + 1
-            } else {
-                format_row
-            };
-            moved_formats.insert((sheet, format_row, column), format);
-        }
-        self.formats = moved_formats;
-        let mut moved_highlights = std::collections::BTreeMap::new();
-        for ((sheet, highlight_row, column), color) in std::mem::take(&mut self.highlights) {
-            let highlight_row = if sheet == selected_sheet && highlight_row >= row {
-                highlight_row + 1
-            } else {
-                highlight_row
-            };
-            moved_highlights.insert((sheet, highlight_row, column), color);
-        }
-        self.highlights = moved_highlights;
-        // A paste highlight is screen state, but it must follow the shifted
-        // cells or it would colour the wrong place after an insert.
-        if let Some((sheet, top, left, bottom, right)) = self.paste_highlight {
-            if sheet == selected_sheet {
-                let shift = |value: usize| if value >= row { value + 1 } else { value };
-                self.paste_highlight = Some((sheet, shift(top), left, shift(bottom), right));
-            }
-        }
-        if let Some(editor) = self.editor.as_mut() {
-            let mut moved_editor_formats = std::collections::BTreeMap::new();
-            for (key, format) in std::mem::take(&mut editor.formats) {
-                let (sheet, format_row, column) = key;
-                let format_row = if sheet == selected_sheet && format_row >= row {
-                    format_row + 1
-                } else {
-                    format_row
-                };
-                moved_editor_formats.insert((sheet, format_row, column), format);
-            }
-            editor.formats = moved_editor_formats;
-        }
-        true
+        self.insert_line(Some(row), None)
     }
 
+    /// Insert an empty column to the left of the selected one.
     pub fn insert_column_after_selected(&mut self) -> bool {
-        if self.editor.is_none() {
-            return false;
-        }
         let column = self
             .selection
             .column
             .or_else(|| self.selected_cell.map(|(_, column)| column))
             .unwrap_or(0);
-        let Some(sheet) = self.sheets.get_mut(self.selected_sheet) else {
+        self.insert_line(None, Some(column))
+    }
+
+    /// Shift values, formulas and formats behind a new row or column.
+    fn insert_line(&mut self, row: Option<usize>, column: Option<usize>) -> bool {
+        let sheet_index = self.selected_sheet;
+        let (Some(editor), Some(sheet)) = (self.editor.as_mut(), self.sheets.get_mut(sheet_index))
+        else {
             return false;
         };
+        let shifted = |value: usize, line: Option<usize>| {
+            value + usize::from(line.is_some_and(|line| value >= line))
+        };
         for cell in &mut sheet.cells {
-            if cell.column >= column {
-                cell.column += 1;
-            }
+            cell.row = shifted(cell.row, row);
+            cell.column = shifted(cell.column, column);
         }
-        sheet.column_count = sheet.column_count.saturating_add(1).min(16_384);
-        let selected_sheet = self.selected_sheet;
-        let mut moved = std::collections::BTreeMap::new();
-        for (key, formula) in std::mem::take(&mut self.formulas) {
-            let (sheet, formula_row, formula_column) = key;
-            let formula_column = if sheet == selected_sheet && formula_column >= column {
-                formula_column + 1
+        let grown = |count: usize, line: Option<usize>, limit: usize| {
+            (count + usize::from(line.is_some())).min(limit)
+        };
+        sheet.row_count = grown(sheet.row_count, row, 1_048_576);
+        sheet.column_count = grown(sheet.column_count, column, 16_384);
+        let move_key = |key: (usize, usize, usize)| {
+            if key.0 == sheet_index {
+                (key.0, shifted(key.1, row), shifted(key.2, column))
             } else {
-                formula_column
-            };
-            moved.insert((sheet, formula_row, formula_column), formula);
-        }
-        self.formulas = moved;
-        for ((sheet, _, _), formula) in self.formulas.iter_mut() {
-            if *sheet == selected_sheet {
-                *formula = crate::table_formula::shift_references(formula, 0, 0, column + 1, 1);
+                key
             }
-        }
-        if let Some(editor) = self.editor.as_mut() {
-            editor.formulas = self.formulas.clone();
-        }
-        let mut moved_formats = std::collections::BTreeMap::new();
-        for (key, format) in std::mem::take(&mut self.formats) {
-            let (sheet, format_row, format_column) = key;
-            let format_column = if sheet == selected_sheet && format_column >= column {
-                format_column + 1
-            } else {
-                format_column
-            };
-            moved_formats.insert((sheet, format_row, format_column), format);
-        }
-        self.formats = moved_formats;
-        let mut moved_highlights = std::collections::BTreeMap::new();
-        for ((sheet, row, highlight_column), color) in std::mem::take(&mut self.highlights) {
-            let highlight_column = if sheet == selected_sheet && highlight_column >= column {
-                highlight_column + 1
-            } else {
-                highlight_column
-            };
-            moved_highlights.insert((sheet, row, highlight_column), color);
-        }
-        self.highlights = moved_highlights;
-        if let Some((sheet, top, left, bottom, right)) = self.paste_highlight {
-            if sheet == selected_sheet {
-                let shift = |value: usize| if value >= column { value + 1 } else { value };
-                self.paste_highlight = Some((sheet, top, shift(left), bottom, shift(right)));
-            }
-        }
-        if let Some(editor) = self.editor.as_mut() {
-            let mut moved_editor_formats = std::collections::BTreeMap::new();
-            for (key, format) in std::mem::take(&mut editor.formats) {
-                let (sheet, format_row, format_column) = key;
-                let format_column = if sheet == selected_sheet && format_column >= column {
-                    format_column + 1
+        };
+        self.formulas = std::mem::take(&mut self.formulas)
+            .into_iter()
+            .map(|(key, formula)| {
+                let formula = if key.0 == sheet_index {
+                    crate::table_formula::shift_references(
+                        &formula,
+                        row.map_or(0, |row| row + 1),
+                        isize::from(row.is_some()),
+                        column.map_or(0, |column| column + 1),
+                        isize::from(column.is_some()),
+                    )
                 } else {
-                    format_column
+                    formula
                 };
-                moved_editor_formats.insert((sheet, format_row, format_column), format);
-            }
-            editor.formats = moved_editor_formats;
+                (move_key(key), formula)
+            })
+            .collect();
+        editor.formulas = self.formulas.clone();
+        for formats in [&mut self.formats, &mut editor.formats] {
+            *formats = std::mem::take(formats)
+                .into_iter()
+                .map(|(key, format)| (move_key(key), format))
+                .collect();
+        }
+        self.highlights = std::mem::take(&mut self.highlights)
+            .into_iter()
+            .map(|(key, color)| (move_key(key), color))
+            .collect();
+        // A paste highlight is screen state, but it must follow the shifted
+        // cells or it would colour the wrong place after an insert.
+        if let Some((sheet, top, left, bottom, right)) = self.paste_highlight {
+            let (_, top, left) = move_key((sheet, top, left));
+            let (_, bottom, right) = move_key((sheet, bottom, right));
+            self.paste_highlight = Some((sheet, top, left, bottom, right));
         }
         true
     }
@@ -898,30 +856,43 @@ impl SpreadsheetDocument {
         let Some(sheet) = self.sheets.get_mut(self.selected_sheet) else {
             return false;
         };
-        let before = sheet.cells.len();
+        let before = (sheet.cells.len(), self.formats.len(), self.formulas.len());
         sheet
             .cells
             .retain(|cell| !(row == Some(cell.row) || column == Some(cell.column)));
+        let cells = sheet.cells.len();
         let sheet_index = self.selected_sheet;
-        self.highlights.retain(|(sheet, cell_row, cell_column), _| {
-            !(*sheet == sheet_index && (row == Some(*cell_row) || column == Some(*cell_column)))
-        });
-        self.formats.retain(|(sheet, cell_row, cell_column), _| {
-            !(*sheet == sheet_index && (row == Some(*cell_row) || column == Some(*cell_column)))
-        });
+        let keep = |key: &(usize, usize, usize)| {
+            key.0 != sheet_index || !(row == Some(key.1) || column == Some(key.2))
+        };
+        self.highlights.retain(|key, _| keep(key));
+        self.formats.retain(|key, _| keep(key));
+        self.formulas.retain(|key, _| keep(key));
         if let Some(editor) = self.editor.as_mut() {
-            editor.formats.retain(|(sheet, cell_row, cell_column), _| {
-                !(*sheet == sheet_index && (row == Some(*cell_row) || column == Some(*cell_column)))
-            });
+            editor.formats.retain(|key, _| keep(key));
+            editor.formulas.retain(|key, _| keep(key));
         }
-        sheet.cells.len() != before
+        // A row holding only a fill counts too, or it could not be undone.
+        before != (cells, self.formats.len(), self.formulas.len())
+    }
+
+    /// Top left cell of the selection, or A1.
+    fn first_selected_cell(&self) -> (usize, usize) {
+        let selection = &self.selection;
+        match (selection.range_start, selection.range_end) {
+            _ if selection.row.is_some() || selection.column.is_some() => {
+                (selection.row.unwrap_or(0), selection.column.unwrap_or(0))
+            }
+            (Some(start), Some(end)) => (start.0.min(end.0), start.1.min(end.1)),
+            _ => self.selected_cell.unwrap_or((0, 0)),
+        }
     }
 
     pub fn show_editor(&mut self, ui: &mut egui::Ui, _generation: u64) -> bool {
         if self.editor.is_none() {
             return false;
         }
-        let (row, column) = self.selected_cell.unwrap_or((0, 0));
+        let (row, column) = self.first_selected_cell();
         let mut changed = false;
 
         // Editing row: compact; no repeated labels, no full-width controls.
@@ -953,36 +924,32 @@ impl SpreadsheetDocument {
                     .on_hover_text(tr!("Выделенный диапазон", "Selected range"));
                 }
             }
+            // The first selected cell shows its format; changes go to all of them.
+            let (format_row, format_column) = self.first_selected_cell();
             let key = (self.selected_sheet, row, column);
-            let mut format = self
-                .editor
-                .as_ref()
-                .unwrap()
-                .formats
-                .get(&key)
-                .copied()
-                .unwrap_or_default();
-            let size_changed = ui
+            let format_key = (self.selected_sheet, format_row, format_column);
+            let mut format = self.formats.get(&format_key).copied().unwrap_or_default();
+            if ui
                 .add_sized(
                     [44.0, 20.0],
-                    egui::DragValue::new(&mut format.size).range(6..=72),
+                    egui::DragValue::new(&mut format.size)
+                        .range(6..=72)
+                        .update_while_editing(false),
                 )
-                .on_hover_text(tr!("Кегль, пт", "Font size, pt"))
-                .changed();
-            let bold_changed = ui
+                .on_hover_text(tr!(
+                    "Кегль выделенных ячеек, пт",
+                    "Font size of selected cells, pt"
+                ))
+                .changed()
+            {
+                changed |= self.format_selection(|cell| cell.size = format.size);
+            }
+            if ui
                 .add(egui::Checkbox::without_text(&mut format.bold))
                 .on_hover_text(tr!("Жирный", "Bold"))
-                .changed();
-            if size_changed || bold_changed {
-                let current = self
-                    .selected_sheet()
-                    .unwrap()
-                    .cell_value(row, column)
-                    .to_owned();
-                self.set_cell_text(row, column, current);
-                self.editor.as_mut().unwrap().formats.insert(key, format);
-                self.formats.insert(key, format);
-                changed = true;
+                .changed()
+            {
+                changed |= self.format_selection(|cell| cell.bold = format.bold);
             }
 
             if let Some((selected_row, selected_column)) = self.selected_cell {
@@ -1023,7 +990,8 @@ impl SpreadsheetDocument {
                     state.store(ui.ctx(), response.id);
                 }
                 if response.changed() {
-                    self.set_cell_text(selected_row, selected_column, self.value_input.clone());
+                    let value = self.literal_input(self.value_input.clone());
+                    self.set_cell_text(selected_row, selected_column, value);
                     changed = true;
                 }
                 if ui
@@ -1256,7 +1224,8 @@ impl SpreadsheetDocument {
                 });
             if apply {
                 let (row, column) = self.selected_cell.unwrap_or((0, 0));
-                self.set_cell_text(row, column, self.value_input.clone());
+                let value = self.literal_input(self.value_input.clone());
+                self.set_cell_text(row, column, value);
                 changed = true;
                 open = false;
             } else if cancel {
@@ -1344,6 +1313,14 @@ impl SpreadsheetDocument {
         }
         self.range_drag_start = edit.range_drag_start;
         self.last_fill = edit.last_fill;
+        if let Some(target) = edit.window {
+            self.preview_anchor = Some(target);
+            // The active cell would otherwise stretch the sheet to itself.
+            self.selected_cell = None;
+            self.vertical_offset = 0.0;
+            self.horizontal_offset = 0.0;
+            ui.ctx().request_repaint();
+        }
         let range_has_more_than_one_cell =
             match (self.selection.range_start, self.selection.range_end) {
                 (Some(start), Some(end)) => start != end,
@@ -1410,6 +1387,7 @@ impl SpreadsheetDocument {
             } else {
                 text
             };
+            let value = self.literal_input(value);
             self.set_cell_text(row, column, value);
         }
         if inline_edited {
@@ -1550,6 +1528,69 @@ struct InlineEdit {
     cell_rects: Vec<(usize, usize, egui::Rect)>,
     range_drag_start: Option<(usize, usize)>,
     last_fill: Option<(usize, usize, usize, usize, usize)>,
+    /// Another part of a large sheet to show.
+    window: Option<(usize, usize)>,
+}
+
+/// The grid draws a limited window. These buttons move it over a larger sheet;
+/// returns the cell the new window is centred on.
+fn show_window_controls(
+    ui: &mut egui::Ui,
+    rows: (&std::ops::Range<usize>, usize),
+    columns: (&std::ops::Range<usize>, usize),
+) -> Option<(usize, usize)> {
+    let centre = |range: &std::ops::Range<usize>| range.start + range.len() / 2;
+    let mut target = None;
+    if rows.0.len() >= rows.1 && columns.0.len() >= columns.1 {
+        return None;
+    }
+    ui.horizontal(|ui| {
+        let mut axis = |range: &std::ops::Range<usize>, total: usize, label: String| {
+            if range.len() >= total {
+                return None;
+            }
+            let mut start = None;
+            let back = egui::Button::new("◀").small();
+            if ui.add_enabled(range.start > 0, back).clicked() {
+                start = Some(range.start.saturating_sub(range.len()));
+            }
+            ui.label(egui::RichText::new(label).color(egui::Color32::DARK_GRAY));
+            let forward = egui::Button::new("▶").small();
+            if ui.add_enabled(range.end < total, forward).clicked() {
+                start = Some((range.start + range.len()).min(total - range.len()));
+            }
+            start.map(|start| start + range.len() / 2)
+        };
+        let row = axis(
+            rows.0,
+            rows.1,
+            tfm!(
+                "Строки {}–{} из {}",
+                "Rows {}–{} of {}",
+                rows.0.start + 1,
+                rows.0.end,
+                rows.1
+            ),
+        );
+        let column = axis(
+            columns.0,
+            columns.1,
+            tfm!(
+                "Столбцы {}–{} из {}",
+                "Columns {}–{} of {}",
+                column_name(columns.0.start),
+                column_name(columns.0.end.saturating_sub(1)),
+                columns.1
+            ),
+        );
+        if row.is_some() || column.is_some() {
+            target = Some((
+                row.unwrap_or_else(|| centre(rows.0)),
+                column.unwrap_or_else(|| centre(columns.0)),
+            ));
+        }
+    });
+    target
 }
 
 pub fn column_name(mut column: usize) -> String {
@@ -1598,6 +1639,20 @@ fn highlighted_cell_text(text: &str, query: &str, size: f32) -> egui::WidgetText
         job.append(&text[cursor..], 0.0, normal);
     }
     egui::WidgetText::LayoutJob(job)
+}
+
+/// The stored value as the user edits it. An unfinished number such as "2,"
+/// must stay as typed, so only a complete decimal gets the chosen separator.
+fn editing_text(value: &str, separator: DecimalSeparator) -> String {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    match value.trim_start_matches('-').split_once('.') {
+        Some((whole, fraction))
+            if separator == DecimalSeparator::Comma && digits(whole) && digits(fraction) =>
+        {
+            value.replace('.', ",")
+        }
+        _ => value.to_owned(),
+    }
 }
 
 fn format_display_value(value: &str, decimals: Option<u8>, separator: DecimalSeparator) -> String {
@@ -1803,23 +1858,39 @@ fn preview_fill_value(
     }
 }
 
+/// Values of the cells on screen. One pass over the sheet instead of a search
+/// through all of it for each visible cell.
+type VisibleCells<'a> = std::collections::HashMap<(usize, usize), &'a str>;
+
+fn visible_cells<'a>(
+    sheet: &'a SpreadsheetModel,
+    columns: &std::ops::Range<usize>,
+    rows: &std::ops::Range<usize>,
+) -> VisibleCells<'a> {
+    let mut visible = VisibleCells::new();
+    for cell in &sheet.cells {
+        if rows.contains(&cell.row) && columns.contains(&cell.column) {
+            visible
+                .entry((cell.row, cell.column))
+                .or_insert(cell.value.as_str());
+        }
+    }
+    visible
+}
+
 fn column_widths(
-    sheet: &SpreadsheetModel,
+    visible: &VisibleCells<'_>,
     columns: std::ops::Range<usize>,
-    rows: std::ops::Range<usize>,
     zoom: f32,
 ) -> Vec<f32> {
-    columns
-        .map(|column| {
-            let content_width = sheet
-                .cells
-                .iter()
-                .filter(|cell| cell.column == column && rows.contains(&cell.row))
-                .map(|cell| cell.value.chars().count())
-                .max()
-                .unwrap_or(0);
-            (content_width as f32 * 7.5 + 20.0).clamp(90.0, 260.0) * zoom
-        })
+    let mut longest = vec![0; columns.len()];
+    for ((_, column), value) in visible {
+        let length = &mut longest[column - columns.start];
+        *length = value.chars().count().max(*length);
+    }
+    longest
+        .into_iter()
+        .map(|length| (length as f32 * 7.5 + 20.0).clamp(90.0, 260.0) * zoom)
         .collect()
 }
 
@@ -1917,7 +1988,9 @@ fn render_cells(
         MAX_PREVIEW_ROWS,
         search.anchor.map(|(row, _)| row),
     );
-    let column_widths = column_widths(sheet, columns.clone(), rows.clone(), zoom);
+    let visible = visible_cells(sheet, &columns, &rows);
+    let value_at = |row: usize, column: usize| visible.get(&(row, column)).copied().unwrap_or("");
+    let column_widths = column_widths(&visible, columns.clone(), zoom);
     let mut selected = None;
 
     egui::Frame::none()
@@ -1929,6 +2002,13 @@ fn render_cells(
                     .size(22.0 * zoom)
                     .color(egui::Color32::BLACK),
             );
+            if let Some(edit) = edit.as_mut() {
+                edit.window = show_window_controls(
+                    ui,
+                    (&rows, sheet.row_count),
+                    (&columns, sheet.column_count),
+                );
+            }
             ui.add_space(6.0 * zoom);
             if let Some(edit) = edit.as_mut() {
                 let pointer_over_table = ui.rect_contains_pointer(ui.max_rect());
@@ -2125,7 +2205,7 @@ fn render_cells(
                                         .and_then(|(top, left, bottom, right, target)| {
                                             preview_fill_value(sheet, top, left, bottom, right, target, row, column)
                                         })
-                                        .unwrap_or_else(|| sheet.cell_value(row, column).to_owned());
+                                        .unwrap_or_else(|| value_at(row, column).to_owned());
                                     let is_active = active_cell == Some((row, column));
                                     let display_text = format_display_value(
                                         &cell_value,
@@ -2148,7 +2228,7 @@ fn render_cells(
                                         value = value.strong();
                                     }
                                     let is_target = search.target == Some((row, column));
-                                    let is_match = !crate::search::ranges(sheet.cell_value(row, column), search.query, 1).is_empty();
+                                    let is_match = !crate::search::ranges(value_at(row, column), search.query, 1).is_empty();
                                     let selected_by_table = selection.as_ref().is_some_and(|selection| {
                                         selection.row == Some(row) || selection.column == Some(column)
                                     });
@@ -2250,8 +2330,14 @@ fn render_cells(
                                                         ui.memory_mut(|m|m.request_focus(id));
                                                         edit.focus_used = true;
                                                     }
-                                                    let original_text=sheet.cell_value(row,column).to_owned();
-                                                    let mut text=format_display_value(&original_text,search.decimals,search.decimal_separator);
+                                                    let original_text=value_at(row,column).to_owned();
+                                                    // Rounding is for display only: editing starts from
+                                                    // the stored value.
+                                                    let mut text = if ui.memory(|m| m.has_focus(id)) {
+                                                        editing_text(&original_text, search.decimal_separator)
+                                                    } else {
+                                                        format_display_value(&original_text, search.decimals, search.decimal_separator)
+                                                    };
                                                     if ui.memory(|m|m.has_focus(id)) {
                                                         let reverse = ui.input(|i|i.modifiers.shift);
                                                         let modifiers = if reverse { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };

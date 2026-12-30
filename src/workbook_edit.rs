@@ -153,11 +153,17 @@ impl WorkbookEditor {
                 .map_err(|e| DocxError::UnsafeSave(format!("XLSX verification failed: {e}")))?;
             if reopened.sheets.len() != sheets.len()
                 || reopened.sheets.iter().zip(sheets).any(|(a, b)| {
-                    a.sheet_name != b.sheet_name
-                        || a.cells.len() != b.cells.len()
-                        || b.cells
+                    a.sheet_name != b.sheet_name || a.cells.len() != b.cells.len() || {
+                        let saved: std::collections::HashMap<_, _> = a
+                            .cells
                             .iter()
-                            .any(|c| a.cell_value(c.row, c.column) != c.value)
+                            .map(|cell| ((cell.row, cell.column), cell.value.as_str()))
+                            .collect();
+                        b.cells.iter().any(|cell| {
+                            saved.get(&(cell.row, cell.column)).copied()
+                                != Some(cell.value.as_str())
+                        })
+                    }
                 })
             {
                 return Err(DocxError::UnsafeSave(

@@ -186,8 +186,8 @@ fn validate_clean_package(
             "clean DOCX image count did not round-trip".into(),
         ));
     }
-    let file = std::fs::File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
+    let bytes = std::fs::read(path)?;
+    let mut archive = ZipArchive::new(std::io::Cursor::new(bytes.as_slice()))?;
     let allowed = |name: &str| {
         matches!(
             name,

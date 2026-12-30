@@ -883,7 +883,7 @@ fn delete_after_ctrl_a_clears_all_docx_text_as_one_undo_without_removing_images_
     let _ = ctx.run(search_key(egui::Key::A, command), |ctx| {
         app.handle_docx_selection_shortcuts(ctx)
     });
-    assert!(app.select_all_docx);
+    assert!(app.all_docx_selected());
     assert!(!app.is_dirty());
     let _ = ctx.run(
         search_key(egui::Key::Delete, egui::Modifiers::NONE),
@@ -921,7 +921,6 @@ fn native_fragment_delete_removes_selected_text_and_character_at_cursor() {
     let ctx = egui::Context::default();
     let mut paragraph = paragraph("Ёжик ABC");
     let mut selected = None;
-    let mut all = false;
     let mut focus_pending = false;
     let mut render = |input| {
         ctx.run(input, |ctx| {
@@ -937,8 +936,9 @@ fn native_fragment_delete_removes_selected_text_and_character_at_cursor() {
                         query: "",
                         current_match: None,
                         scroll_to_match: false,
-                        selected_fragment_id: &mut selected,
-                        select_all_docx: &mut all,
+                        selection: &mut selected,
+                        hits: &mut Vec::new(),
+                        leave: &mut None,
                         editor_generation: 0,
                         focus_pending: &mut focus_pending,
                         reveal_focused: false,
@@ -1042,8 +1042,9 @@ fn paragraph_galley(
                     query: "",
                     current_match: None,
                     scroll_to_match: false,
-                    selected_fragment_id: &mut selected,
-                    select_all_docx: &mut false,
+                    selection: &mut selected,
+                    hits: &mut Vec::new(),
+                    leave: &mut None,
                     editor_generation: 0,
                     focus_pending: &mut false,
                     reveal_focused: false,

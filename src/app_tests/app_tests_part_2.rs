@@ -344,7 +344,7 @@ fn delete_all_is_blocked_for_toolbar_fields_and_modal_prompts() {
             app.search_input_id = Some(id);
         }
         ctx.memory_mut(|m| m.request_focus(id));
-        app.select_all_docx = true;
+        app.select_all_docx();
         let _ = ctx.run(
             search_key(egui::Key::Delete, egui::Modifiers::NONE),
             |ctx| {
@@ -1258,4 +1258,425 @@ fn far_pages_are_skipped_without_losing_focus_height_or_search_jumps() {
     assert_eq!(ctx.memory(|memory| memory.focused()), Some(first_editor));
     let _ = frame(&mut app, vec![egui::Event::Text("Ё".into())]);
     assert!(loaded_docx_text(&app).contains('Ё'));
+}
+
+/// Drives the whole window with real pointer and keyboard events.
+struct Screen {
+    ctx: egui::Context,
+    app: NotOfficeApp,
+    time: f64,
+}
+
+impl Screen {
+    fn open(path: &Path) -> Self {
+        let mut app = NotOfficeApp {
+            zoom: 1.0,
+            ..Default::default()
+        };
+        app.request_open_path(path.to_path_buf());
+        let mut screen = Self {
+            ctx: egui::Context::default(),
+            app,
+            time: 0.0,
+        };
+        for _ in 0..5 {
+            screen.frame(vec![]);
+        }
+        screen
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.time += 0.4;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        self.ctx.run(input, |ctx| self.app.show(ctx))
+    }
+
+    fn pointer(&mut self, pos: egui::Pos2, pressed: bool) {
+        self.frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]);
+    }
+
+    fn click(&mut self, pos: egui::Pos2) {
+        self.frame(vec![egui::Event::PointerMoved(pos)]);
+        self.pointer(pos, true);
+        self.pointer(pos, false);
+        self.frame(vec![]);
+    }
+
+    fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        let event = |pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        self.time += 0.4;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            time: Some(self.time),
+            modifiers,
+            events: vec![event(true), event(false)],
+            ..Default::default()
+        };
+        let _ = self.ctx.run(input, |ctx| self.app.show(ctx));
+        self.frame(vec![]);
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for character in text.chars() {
+            self.frame(vec![egui::Event::Text(character.to_string())]);
+        }
+        self.frame(vec![]);
+    }
+
+    /// Screen rectangle of a painted text.
+    fn find(&mut self, text: &str) -> egui::Rect {
+        fn search(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| search(shape, text)),
+                egui::Shape::Text(shape) if shape.galley.job.text == text => {
+                    Some(shape.galley.rect.translate(shape.pos.to_vec2()))
+                }
+                _ => None,
+            }
+        }
+        let output = self.frame(vec![]);
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| search(&shape.shape, text))
+            .unwrap_or_else(|| panic!("{text:?} is not on screen"))
+    }
+
+    fn model(&self) -> &DocumentModel {
+        &self.app.docx.as_ref().unwrap().model
+    }
+
+    fn selected_text(&self) -> String {
+        let (start, end) = self.app.docx_selection.unwrap().range();
+        self.model().range_text(start, end)
+    }
+}
+
+const COMMAND: egui::Modifiers = egui::Modifiers {
+    alt: false,
+    ctrl: true,
+    shift: false,
+    mac_cmd: false,
+    command: true,
+};
+
+fn two_paragraph_screen(folder: &Path) -> Screen {
+    let path = folder.join("selection.docx");
+    write_docx_xml_fixture(
+        &path,
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Первый абзац</w:t></w:r></w:p><w:p/><w:p><w:r><w:t xml:space="preserve">Второй </w:t></w:r><w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:t>крупный</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Ячейка</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+    );
+    Screen::open(&path)
+}
+
+#[test]
+fn select_all_survives_clicks_on_the_toolbar_and_typing_a_font_size() {
+    let folder = tempfile::tempdir().unwrap();
+    for with_button in [false, true] {
+        let mut screen = two_paragraph_screen(folder.path());
+        let text = screen.find("Первый абзац");
+        screen.click(text.center());
+        if with_button {
+            let button = screen.find("Выделить всё").center();
+            screen.click(button);
+        } else {
+            screen.key(egui::Key::A, COMMAND);
+        }
+        assert!(screen.app.all_docx_selected());
+        // An empty part of the toolbar, then the size field itself.
+        let label = screen.find("Шрифт");
+        screen.click(label.center());
+        assert!(screen.app.all_docx_selected(), "toolbar click");
+        let size = screen.find("12.0 pt").center();
+        screen.click(size);
+        assert!(screen.app.all_docx_selected(), "size field click");
+        screen.key(egui::Key::A, COMMAND);
+        screen.type_text("14");
+        screen.key(egui::Key::Enter, Default::default());
+        assert!(screen.app.all_docx_selected(), "after Enter");
+        assert!(screen
+            .model()
+            .paragraphs
+            .iter()
+            .flat_map(|paragraph| &paragraph.fragments)
+            .all(|fragment| fragment.font_size_half_points == Some(28)));
+        assert_eq!(screen.app.undo_stack.len(), 1, "one undo step");
+        // The keyboard is back in the document: Ctrl+Z works at once.
+        screen.key(egui::Key::Z, COMMAND);
+        assert!(!screen.app.is_dirty());
+    }
+}
+
+#[test]
+fn a_size_typed_before_clicking_the_document_goes_to_the_old_selection() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut screen = two_paragraph_screen(folder.path());
+    let first = screen.find("Первый абзац");
+    screen.click(first.center());
+    screen.key(egui::Key::Home, Default::default());
+    screen.key(egui::Key::End, egui::Modifiers::SHIFT);
+    assert_eq!(screen.selected_text(), "Первый абзац");
+    let size = screen.find("12.0 pt").center();
+    screen.click(size);
+    screen.key(egui::Key::A, COMMAND);
+    screen.type_text("18");
+    let second = screen.find("Второй крупный").center();
+    screen.click(second);
+    let sizes: Vec<_> = screen
+        .model()
+        .paragraphs
+        .iter()
+        .flat_map(|paragraph| &paragraph.fragments)
+        .map(|fragment| fragment.font_size_half_points)
+        .collect();
+    assert_eq!(sizes, [Some(36), None, Some(40), None]);
+}
+
+#[test]
+fn dragging_selects_across_paragraphs_and_keys_act_on_the_selection() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut screen = two_paragraph_screen(folder.path());
+    let first = screen.find("Первый абзац");
+    let second = screen.find("Второй крупный");
+    screen.frame(vec![egui::Event::PointerMoved(first.left_center())]);
+    screen.pointer(first.left_center() + egui::vec2(1.0, 0.0), true);
+    screen.frame(vec![egui::Event::PointerMoved(first.center())]);
+    screen.frame(vec![egui::Event::PointerMoved(second.center())]);
+    screen.frame(vec![egui::Event::PointerMoved(second.right_center())]);
+    screen.pointer(second.right_center(), false);
+    screen.frame(vec![]);
+    assert_eq!(screen.selected_text(), "Первый абзац\n\nВторой крупный");
+    // Bold from the toolbar keeps the selection and formats all of it.
+    let bold = screen.find("B").center();
+    screen.click(bold);
+    assert_eq!(screen.selected_text(), "Первый абзац\n\nВторой крупный");
+    let formats: Vec<_> = screen
+        .model()
+        .paragraphs
+        .iter()
+        .flat_map(|paragraph| &paragraph.fragments)
+        .map(|fragment| fragment.format.bold)
+        .collect();
+    assert_eq!(formats, [true, true, true, false]);
+    let output = screen.frame(vec![egui::Event::Copy]);
+    assert_eq!(
+        output.platform_output.copied_text,
+        "Первый абзац\n\nВторой крупный"
+    );
+    // Typing replaces the selection and continues in the same place.
+    screen.type_text("Новое");
+    let texts: Vec<_> = screen.model().paragraphs.iter().map(|p| p.text()).collect();
+    assert_eq!(texts, ["Новое", "", "", "Ячейка"]);
+    screen.app.undo();
+    screen.app.undo();
+    assert_eq!(screen.model().paragraphs[2].text(), "Второй крупный");
+}
+
+#[test]
+fn only_the_selected_word_is_formatted() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut screen = two_paragraph_screen(folder.path());
+    let first = screen.find("Первый абзац");
+    // A caret inside a word formats that word.
+    screen.click(first.left_center() + egui::vec2(12.0, 0.0));
+    let bold = screen.find("B").center();
+    screen.click(bold);
+    let runs: Vec<_> = screen.model().paragraphs[0]
+        .fragments
+        .iter()
+        .map(|fragment| (fragment.text.as_str(), fragment.format.bold))
+        .collect();
+    assert_eq!(runs, [("Первый", true), (" абзац", false)]);
+    let saved = folder.path().join("saved.docx");
+    assert!(screen.app.save_document_to(saved.clone()));
+    let reopened = DocxPackage::open(&saved).unwrap();
+    assert!(reopened.model.same_content(screen.model()));
+    // Undo still works after a save, and so does the next save.
+    screen.app.undo();
+    assert!(screen.app.save_document_to(saved.clone()));
+    let reopened = DocxPackage::open(&saved).unwrap();
+    assert!(!reopened.model.paragraphs[0].fragments[0].format.bold);
+}
+
+#[test]
+fn arrows_walk_through_paragraphs_and_typing_is_one_undo_step() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut screen = two_paragraph_screen(folder.path());
+    let first = screen.find("Первый абзац");
+    screen.click(first.center());
+    let head = |screen: &Screen| screen.app.docx_selection.unwrap().head;
+    screen.key(egui::Key::ArrowDown, Default::default());
+    assert_eq!(head(&screen).paragraph, 2, "the empty paragraph is skipped");
+    screen.key(egui::Key::Home, Default::default());
+    screen.key(egui::Key::ArrowLeft, Default::default());
+    assert_eq!(head(&screen), DocPosition { paragraph: 0, offset: 12 });
+    screen.key(egui::Key::ArrowRight, Default::default());
+    assert_eq!(head(&screen), DocPosition { paragraph: 2, offset: 0 });
+    screen.key(egui::Key::ArrowUp, egui::Modifiers::SHIFT);
+    assert_eq!(head(&screen).paragraph, 0);
+    assert!(screen.app.docx_selection.unwrap().spans);
+    screen.key(egui::Key::ArrowRight, Default::default());
+    assert_eq!(head(&screen), DocPosition { paragraph: 2, offset: 0 });
+    screen.type_text("Слово другое");
+    assert!(screen.model().paragraphs[2].text().starts_with("Слово другоеВторой"));
+    assert_eq!(screen.app.undo_stack.len(), 3, "word, space, word");
+    screen.key(egui::Key::Z, COMMAND);
+    assert!(screen.model().paragraphs[2].text().starts_with("Слово Второй"));
+}
+
+#[test]
+fn list_buttons_mark_every_selected_paragraph() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut screen = two_paragraph_screen(folder.path());
+    screen.app.select_all_docx();
+    let texts = |screen: &Screen| -> Vec<String> {
+        screen.model().paragraphs.iter().map(|p| p.text()).collect()
+    };
+    let original = texts(&screen);
+    screen.app.toggle_docx_list(true);
+    assert_eq!(texts(&screen), ["1. Первый абзац", "", "2. Второй крупный", "3. Ячейка"]);
+    screen.app.toggle_docx_list(false);
+    assert_eq!(texts(&screen)[2], "• Второй крупный");
+    screen.app.toggle_docx_list(false);
+    assert_eq!(texts(&screen), original);
+}
+
+fn sheet_screen(rows: usize) -> Screen {
+    let mut book = SpreadsheetDocument::from_sheets(vec![liteoffice::xlsx::SpreadsheetModel {
+        sheet_name: "Data".into(),
+        cells: (0..rows)
+            .flat_map(|row| {
+                (0..2).map(move |column| liteoffice::xlsx::SpreadsheetCell {
+                    row,
+                    column,
+                    value: format!("{}", row * 10 + column),
+                })
+            })
+            .collect(),
+        row_count: rows,
+        column_count: 2,
+    }]);
+    book.editor = Some(liteoffice::workbook_edit::WorkbookEditor::new(
+        "source.xls".into(),
+        &book.sheets,
+    ));
+    let mut screen = Screen {
+        ctx: egui::Context::default(),
+        app: NotOfficeApp {
+            zoom: 1.0,
+            spreadsheet: Some(book),
+            opened_path: Some("source.xls".into()),
+            ..Default::default()
+        },
+        time: 0.0,
+    };
+    for _ in 0..5 {
+        screen.frame(vec![]);
+    }
+    screen
+}
+
+#[test]
+fn sheet_formatting_covers_the_selection_and_keeps_formulas() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut screen = sheet_screen(3);
+    let book = screen.app.spreadsheet.as_mut().unwrap();
+    book.formulas.insert((0, 1, 1), "=A1+A2".into());
+    book.editor.as_mut().unwrap().formulas = book.formulas.clone();
+    screen.key(egui::Key::A, COMMAND);
+    let book = screen.app.spreadsheet.as_ref().unwrap();
+    assert_eq!(book.selection.range_end, Some((2, 1)));
+    let size = screen.find("12").center();
+    screen.click(size);
+    screen.key(egui::Key::A, COMMAND);
+    screen.type_text("20");
+    screen.key(egui::Key::Enter, Default::default());
+    let book = screen.app.spreadsheet.as_ref().unwrap();
+    assert_eq!(book.selection.range_end, Some((2, 1)), "selection is kept");
+    for row in 0..3 {
+        for column in 0..2 {
+            assert_eq!(book.formats[&(0, row, column)].size, 20, "{row}:{column}");
+        }
+    }
+    assert_eq!(book.formulas[&(0, 1, 1)], "=A1+A2");
+    assert!(screen.app.save_document_to(folder.path().join("sheet.xlsx")));
+    screen.app.undo();
+    assert!(screen.app.spreadsheet.as_ref().unwrap().formats.is_empty());
+}
+
+#[test]
+fn numbers_typed_with_a_decimal_comma_stay_numbers() {
+    let mut screen = sheet_screen(2);
+    screen.app.decimal_separator = DecimalSeparator::Comma;
+    let cell = screen.find("11").center();
+    screen.click(cell);
+    screen.key(egui::Key::A, COMMAND);
+    let cell = screen.find("11").center();
+    screen.click(cell);
+    for _ in 0..3 {
+        screen.key(egui::Key::Backspace, Default::default());
+    }
+    screen.type_text("2,5");
+    screen.key(egui::Key::Enter, Default::default());
+    let value = |screen: &Screen| {
+        let book = screen.app.spreadsheet.as_ref().unwrap();
+        book.selected_sheet().unwrap().cell_value(1, 1).to_owned()
+    };
+    assert_eq!(value(&screen), "2.5");
+}
+
+#[test]
+fn large_sheets_can_be_paged_and_cleared_quickly() {
+    let mut screen = sheet_screen(20_000);
+    screen.find("Строки 1–200 из 20000");
+    let started = std::time::Instant::now();
+    let row = screen.find("▶");
+    // The first arrow belongs to the toolbar, the pager one follows its label.
+    let label = screen.find("Строки 1–200 из 20000");
+    screen.click(egui::pos2(label.right() + 16.0, label.center().y));
+    assert!(row.is_positive());
+    screen.find("Строки 201–400 из 20000");
+    screen.app.select_all_cells();
+    let before = screen.app.workbook_snapshot();
+    assert!(screen.app.spreadsheet.as_mut().unwrap().clear_selected_range());
+    screen.app.record_workbook_edit(before);
+    screen.app.undo();
+    let book = screen.app.spreadsheet.as_ref().unwrap();
+    assert_eq!(book.selected_sheet().unwrap().cells.len(), 40_000);
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+#[test]
+fn deleting_a_row_that_only_has_colour_can_be_undone() {
+    let mut screen = sheet_screen(2);
+    let book = screen.app.spreadsheet.as_mut().unwrap();
+    book.selection.row = Some(5);
+    assert!(book.set_selection_fill(Some([1, 2, 3])));
+    assert!(book.delete_selected_row_or_column());
+    assert!(book.formats.is_empty());
 }

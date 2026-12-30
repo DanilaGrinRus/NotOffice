@@ -5,12 +5,13 @@ mod legacy_layout;
 mod pdf_view;
 mod ui_shell;
 mod ui_theme;
+mod workers;
 use docx_view::*;
 use eframe::egui;
 use liteoffice::clean_copy;
 use liteoffice::clipboard;
 use liteoffice::doc::LegacyDocPackage;
-use liteoffice::docx::{DocumentModel, DocxPackage};
+use liteoffice::docx::{DocPosition, DocumentModel, DocxPackage, FormatChange};
 use liteoffice::file_ops::{self, DocumentKind};
 use liteoffice::legacy_sidecar;
 use liteoffice::preferences;
@@ -24,24 +25,14 @@ use liteoffice::spreadsheet_ui::{
 };
 use liteoffice::theme::Theme;
 use liteoffice::workbook_edit::{CellFormat, CellKey};
-use liteoffice::xls::XlsPackage;
-use liteoffice::xlsx::{SpreadsheetModel, XlsxPackage};
+use liteoffice::xlsx::SpreadsheetModel;
 use liteoffice::{tfm, tr};
 use std::path::{Path, PathBuf};
+use workers::*;
 
 include!("main_helpers.inc.rs");
 fn main() -> eframe::Result<()> {
-    if let Some(code) = xlsx_worker_mode()
-        .or_else(docx_worker_mode)
-        .or_else(xls_worker_mode)
-        .or_else(doc_worker_mode)
-        .or_else(docx_save_worker_mode)
-        .or_else(xlsx_save_worker_mode)
-        .or_else(recovery_worker_mode)
-        .or_else(text_save_worker_mode)
-        .or_else(clean_copy_worker_mode)
-        .or_else(legacy_convert_worker_mode)
-    {
+    if let Some(code) = worker_mode() {
         std::process::exit(code);
     }
     liteoffice::app_paths::migrate_legacy_data();
@@ -181,11 +172,22 @@ struct NotOfficeApp {
     recent_paths: Vec<PathBuf>,
     zoom: f32,
     status: String,
-    selected_fragment_id: Option<usize>,
+    docx_selection: Option<DocxSelection>,
+    /// Anchor of a drag that started in a DOCX paragraph.
+    docx_drag: Option<DocPosition>,
+    /// Return the keyboard focus to the document after a toolbar action.
+    docx_refocus: bool,
+    /// Paragraph and caret right after the last typed letter: typing on
+    /// continues the same undo step.
+    docx_typing: Option<DocPosition>,
+    text_typing: Option<usize>,
+    size_drag_recorded: bool,
+    /// Selection a font size is being typed for: a click into the document
+    /// ends the typing and moves the selection at the same time.
+    size_target: Option<DocxSelection>,
     docx_editor_generation: u64,
     docx_focus_pending: bool,
     docx_view_clip_size: Option<egui::Vec2>,
-    select_all_docx: bool,
     select_all_text: bool,
     search_input_id: Option<egui::Id>,
     font_input_id: Option<egui::Id>,
@@ -305,11 +307,16 @@ impl Default for NotOfficeApp {
             recent_paths: load_recent_paths(),
             zoom: saved_zoom,
             status: String::new(),
-            selected_fragment_id: None,
+            docx_selection: None,
+            docx_drag: None,
+            docx_refocus: false,
+            docx_typing: None,
+            text_typing: None,
+            size_drag_recorded: false,
+            size_target: None,
             docx_editor_generation: 0,
             docx_focus_pending: false,
             docx_view_clip_size: None,
-            select_all_docx: false,
             select_all_text: false,
             search_input_id: None,
             font_input_id: None,
@@ -1403,6 +1410,31 @@ impl NotOfficeApp {
         }
     }
 
+    fn select_all_cells(&mut self) {
+        if let Some(book) = self.spreadsheet.as_mut() {
+            book.select_all();
+            self.status = tr!(
+                "Выделена вся таблица; кегль, жирный и цвет применяются ко всем ячейкам",
+                "Whole sheet selected; size, bold and colour apply to every cell"
+            )
+            .into();
+        }
+    }
+
+    fn handle_spreadsheet_select_all(&mut self, ctx: &egui::Context) {
+        let Some(book) = self.spreadsheet.as_ref() else {
+            return;
+        };
+        let focused = ctx.memory(|memory| memory.focused());
+        // The value, formula and search fields keep Ctrl+A for their own text.
+        if self.decision_pending() || (focused.is_some() && focused != book.input_id) {
+            return;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+            self.select_all_cells();
+        }
+    }
+
     fn handle_edit_shortcuts(&mut self, ctx: &egui::Context) {
         let editable_workbook = self
             .spreadsheet
@@ -1457,41 +1489,206 @@ impl NotOfficeApp {
         {
             return;
         }
-        if ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::A)) {
-            self.select_all_docx = true;
-            self.status = tr!(
-                "Выделен весь текст DOCX (включая таблицы); Delete удаляет выделенный текст",
-                "All DOCX text selected (including tables); Delete removes selected text"
-            )
-            .into();
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+            self.select_all_docx();
         }
-        let modifiers = ctx.input(|input| input.modifiers);
-        if self.select_all_docx
-            && !modifiers.alt
-            && ctx.input_mut(|input| {
-                input.consume_key(modifiers, egui::Key::Delete)
-                    || input.consume_key(modifiers, egui::Key::Backspace)
+        let Some(selection) = self
+            .docx_selection
+            .filter(|selection| selection.spans && !selection.is_empty())
+        else {
+            return;
+        };
+        let model = &self.docx.as_ref().expect("checked above").model;
+        let (start, end) = selection.range();
+        // The focused editor sees only its own paragraph, so the document takes
+        // these events before it is drawn.
+        let mut copy = false;
+        let mut replacement: Option<String> = None;
+        let mut moved: Option<(DocPosition, bool)> = None;
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                match event {
+                    egui::Event::Copy => copy = true,
+                    egui::Event::Cut => {
+                        copy = true;
+                        replacement = Some(String::new());
+                    }
+                    egui::Event::Paste(text) | egui::Event::Text(text) => {
+                        replacement.get_or_insert_with(String::new).push_str(text)
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.alt => match key {
+                        egui::Key::Delete | egui::Key::Backspace => {
+                            replacement = Some(String::new())
+                        }
+                        egui::Key::Enter => replacement = Some("\n".into()),
+                        egui::Key::ArrowLeft | egui::Key::ArrowUp if !modifiers.shift => {
+                            moved = Some((start, false))
+                        }
+                        egui::Key::ArrowRight | egui::Key::ArrowDown if !modifiers.shift => {
+                            moved = Some((end, false))
+                        }
+                        egui::Key::ArrowLeft => {
+                            moved = Some((step_position(model, selection.head, false), true))
+                        }
+                        egui::Key::ArrowRight => {
+                            moved = Some((step_position(model, selection.head, true), true))
+                        }
+                        egui::Key::ArrowUp => {
+                            let paragraph = selection.head.paragraph.saturating_sub(1);
+                            let offset = selection.head.offset;
+                            moved = Some((DocPosition { paragraph, offset }, true))
+                        }
+                        egui::Key::ArrowDown => {
+                            let last = model.paragraphs.len().saturating_sub(1);
+                            let paragraph = (selection.head.paragraph + 1).min(last);
+                            let offset = selection.head.offset;
+                            moved = Some((DocPosition { paragraph, offset }, true))
+                        }
+                        _ => return true,
+                    },
+                    _ => return true,
+                }
+                false
             })
-        {
-            let package = self.docx.as_mut().unwrap();
+        });
+        if copy {
+            ctx.copy_text(model.range_text(start, end));
+        }
+        if let Some(text) = replacement {
+            let package = self.docx.as_mut().expect("checked above");
             let before = package.model.clone();
-            for fragment in package
-                .model
-                .paragraphs
-                .iter_mut()
-                .flat_map(|p| &mut p.fragments)
-            {
-                fragment.text.clear();
-            }
+            let caret = package.model.replace_range(start, end, &text);
             self.record_docx_edit(before);
-            self.select_all_docx = false;
-            self.selected_fragment_id = None;
+            self.docx_typing = None;
+            self.docx_selection = Some(DocxSelection::caret(caret));
+            self.docx_refocus = true;
             self.status = tr!(
-                "Выделенный текст DOCX удалён; изображения и таблицы сохранены — доступна отмена",
-                "Selected DOCX text deleted; images/tables kept — Undo available"
+                "Выделенный текст DOCX заменён; изображения и таблицы сохранены — доступна отмена",
+                "Selected DOCX text replaced; images/tables kept — Undo available"
             )
             .into();
+        } else if let Some((position, extend)) = moved {
+            self.docx_selection = Some(if extend {
+                DocxSelection {
+                    head: position,
+                    ..selection
+                }
+            } else {
+                self.docx_refocus = true;
+                DocxSelection::caret(position)
+            });
         }
+    }
+
+    fn select_all_docx(&mut self) {
+        let Some(package) = self.docx.as_ref() else {
+            return;
+        };
+        self.docx_selection = Some(DocxSelection::all(&package.model));
+        self.status = tr!(
+            "Выделен весь текст DOCX (включая таблицы); Delete удаляет выделенный текст",
+            "All DOCX text selected (including tables); Delete removes selected text"
+        )
+        .into();
+    }
+
+    fn all_docx_selected(&self) -> bool {
+        self.docx.as_ref().is_some_and(|package| {
+            self.docx_selection.is_some_and(|selection| {
+                selection.range() == DocxSelection::all(&package.model).range()
+            })
+        })
+    }
+
+    /// Join the paragraph editors after they were drawn: selection by dragging
+    /// across them and arrow keys that leave one of them.
+    fn connect_docx_paragraphs(
+        &mut self,
+        ctx: &egui::Context,
+        hits: &[ParagraphHit],
+        leave: Option<Leave>,
+    ) {
+        let Some(model) = self.docx.as_ref().map(|package| &package.model) else {
+            return;
+        };
+        let (pressed, down, pointer) = ctx.input(|input| {
+            let pointer = &input.pointer;
+            (
+                pointer.primary_pressed(),
+                pointer.primary_down(),
+                pointer.interact_pos(),
+            )
+        });
+        if pressed {
+            let on_text = pointer.is_some_and(|pointer| {
+                hits.iter().any(|hit| hit.rect.contains(pointer))
+                    && ctx.layer_id_at(pointer) == Some(egui::LayerId::background())
+            });
+            self.docx_drag = self
+                .docx_selection
+                .filter(|_| on_text)
+                .map(|selection| selection.anchor);
+        } else if !down {
+            self.docx_drag = None;
+        }
+        if let (Some(anchor), Some(pointer)) = (self.docx_drag.filter(|_| !pressed), pointer) {
+            if let Some(head) = hit_test(hits, pointer) {
+                if head.paragraph != anchor.paragraph {
+                    self.docx_selection = Some(DocxSelection {
+                        anchor,
+                        head,
+                        spans: true,
+                    });
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if let Some(leave) = leave {
+            if let Some(position) = enter_neighbour(model, hits, leave) {
+                let previous = self.docx_selection;
+                if let Some(selection) = previous.filter(|_| leave.extend) {
+                    self.docx_selection = Some(DocxSelection {
+                        anchor: selection.anchor,
+                        head: position,
+                        spans: true,
+                    });
+                } else {
+                    self.docx_selection = Some(DocxSelection::caret(position));
+                    self.docx_refocus = true;
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Give the caret back to the document after a toolbar action or a jump.
+    fn refocus_docx(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.docx_refocus) || self.decision_pending() {
+            return;
+        }
+        let (Some(package), Some(selection)) = (self.docx.as_ref(), self.docx_selection) else {
+            return;
+        };
+        let same_paragraph = selection.anchor.paragraph == selection.head.paragraph;
+        let anchor = if same_paragraph {
+            selection.anchor.offset
+        } else {
+            selection.head.offset
+        };
+        place_caret(
+            ctx,
+            &package.model,
+            self.docx_editor_generation,
+            anchor,
+            selection.head,
+        );
+        // Show the caret even when it moved to a paragraph below the view.
+        self.docx_view_clip_size = None;
     }
 
     /// Preview, print and PDF export use the page box stored in the DOCX unless
@@ -1696,11 +1893,10 @@ impl NotOfficeApp {
                 self.workbook_edit_before = None;
                 self.workbook_redo.clear();
                 self.redo_stack.clear();
-                self.selected_fragment_id = None;
+                self.docx_selection = None;
                 self.docx_editor_generation = self.docx_editor_generation.wrapping_add(1);
                 self.docx_focus_pending = true;
                 self.docx_view_clip_size = None;
-                self.select_all_docx = false;
                 self.replace_open = false;
                 self.replacement_input_id = None;
                 self.current_match = 0;
@@ -1911,7 +2107,7 @@ impl NotOfficeApp {
         self.text_undo.clear();
         self.text_redo.clear();
         self.redo_stack.clear();
-        self.selected_fragment_id = None;
+        self.docx_selection = None;
         self.docx_editor_generation = self.docx_editor_generation.wrapping_add(1);
         self.docx_focus_pending = false;
         self.docx_view_clip_size = None;
@@ -2065,7 +2261,7 @@ impl NotOfficeApp {
         self.text_undo.clear();
         self.text_redo.clear();
         self.redo_stack.clear();
-        self.selected_fragment_id = None;
+        self.docx_selection = None;
         self.docx_editor_generation = self.docx_editor_generation.wrapping_add(1);
         self.docx_focus_pending = false;
         self.docx_view_clip_size = None;
@@ -2406,11 +2602,10 @@ impl NotOfficeApp {
         self.recovered_document = false;
         // These fields only belong to the currently displayed document.  They
         // are reset after, never before, a new package has loaded successfully.
-        self.selected_fragment_id = None;
+        self.docx_selection = None;
         self.docx_editor_generation = self.docx_editor_generation.wrapping_add(1);
         self.docx_focus_pending = self.docx.is_some();
         self.docx_view_clip_size = None;
-        self.select_all_docx = false;
         self.replace_open = false;
         self.replacement_input_id = None;
         self.current_match = 0;
@@ -2808,58 +3003,61 @@ impl NotOfficeApp {
         let Some(package) = self.docx.as_ref() else {
             return;
         };
-        if package.model != before {
-            self.search_dirty = true;
-            self.undo_stack.push(before);
-            if self.undo_stack.len() > 100 {
-                self.undo_stack.remove(0);
-            }
-            self.redo_stack.clear();
+        if package.model == before {
+            return;
+        }
+        self.search_dirty = true;
+        self.redo_stack.clear();
+        let typed = typed_letter(&before, &package.model);
+        let continues = typed.is_some() && typed == self.docx_typing;
+        self.docx_typing = typed.map(|position| DocPosition {
+            offset: position.offset + 1,
+            ..position
+        });
+        if !continues {
+            push_bounded(&mut self.undo_stack, before);
         }
     }
 
+    /// Paragraphs touched by the selection become list items, or stop being
+    /// list items when all of them already are.
     fn toggle_docx_list(&mut self, numbered: bool) {
-        let Some(package) = self.docx.as_mut() else {
-            return;
-        };
-        let Some(fragment_id) = self.selected_fragment_id else {
-            return;
-        };
-        let Some(paragraph_index) = package
-            .model
-            .paragraphs
-            .iter()
-            .position(|p| p.fragments.iter().any(|f| f.id == fragment_id))
-        else {
+        let (Some(package), Some(selection)) = (self.docx.as_mut(), self.docx_selection) else {
             return;
         };
         let before = package.model.clone();
-        let Some(paragraph) = package.model.paragraphs.get_mut(paragraph_index) else {
-            return;
+        let (start, end) = selection.range();
+        let last = end.paragraph.min(package.model.paragraphs.len() - 1);
+        let paragraphs = &mut package.model.paragraphs[start.paragraph..=last];
+        let several = paragraphs.len() > 1;
+        let texts: Vec<Option<String>> = paragraphs
+            .iter()
+            .map(|paragraph| {
+                let text = paragraph.text();
+                let skip = paragraph.fragments.is_empty() || (several && text.trim().is_empty());
+                (!skip).then_some(text)
+            })
+            .collect();
+        let is_wanted = |text: &String| {
+            list_prefix(text)
+                .is_some_and(|(prefix, is_number)| !prefix.is_empty() && is_number == numbered)
         };
-        let Some(first) = paragraph.fragments.first_mut() else {
-            return;
-        };
-        let bullet = "• ";
-        let number = "1. ";
-        let old_prefix = if first.text.starts_with(bullet) {
-            Some(bullet)
-        } else if first.text.starts_with(number) {
-            Some(number)
-        } else if first.text.starts_with("- ") {
-            Some("- ")
-        } else {
-            None
-        };
-        let desired = if numbered { number } else { bullet };
-        if old_prefix == Some(desired) {
-            first.text = first.text[desired.len()..].to_owned();
-        } else if let Some(prefix) = old_prefix {
-            first.text = format!("{desired}{}", &first.text[prefix.len()..]);
-        } else {
-            first.text = format!("{desired}{}", first.text);
+        let remove = texts.iter().flatten().all(is_wanted);
+        let mut number = 0;
+        for (paragraph, text) in paragraphs.iter_mut().zip(texts) {
+            let Some(text) = text else { continue };
+            let body = &text[list_prefix(&text).map_or(0, |(prefix, _)| prefix.len())..];
+            number += 1;
+            paragraph.set_text(&if remove {
+                body.to_owned()
+            } else if numbered {
+                format!("{number}. {body}")
+            } else {
+                format!("• {body}")
+            });
         }
         self.record_docx_edit(before);
+        self.docx_typing = None;
         self.status = tr!(
             "Список DOCX изменён; Enter продолжает список; доступна отмена",
             "DOCX list changed; Enter continues it; Undo available"
@@ -2867,54 +3065,30 @@ impl NotOfficeApp {
         .into();
     }
 
-    fn change_docx_run_format(&mut self, format: liteoffice::docx::RunFormat) {
-        let Some(package) = self.docx.as_mut() else {
+    /// Format the selection, or the word at the caret. `continues` joins the
+    /// change to the previous undo step.
+    fn format_docx_selection(&mut self, change: FormatChange, continues: bool) {
+        let selection = self.size_target.take().or(self.docx_selection);
+        let (Some(package), Some(selection)) = (self.docx.as_mut(), selection) else {
+            return;
+        };
+        let Some((start, end)) = selection.target(&package.model) else {
             return;
         };
         let before = package.model.clone();
-        let changed = if self.select_all_docx {
-            package.model.set_all_run_format(format)
-        } else if let Some(fragment_id) = self.selected_fragment_id {
-            package.model.set_run_format(fragment_id, format)
-        } else {
-            false
-        };
-        if changed {
-            self.record_docx_edit(before);
-            self.status = tr!(
-                "Форматирование DOCX изменено; доступна отмена",
-                "DOCX formatting changed; Undo available"
-            )
-            .into();
-        }
-    }
-
-    fn change_font_size(&mut self, half_points: u16) {
-        let Some(package) = self.docx.as_mut() else {
-            return;
-        };
-        if !(12..=144).contains(&half_points) {
+        if !package.model.format_range(start, end, change) {
             return;
         }
-        let before = package.model.clone();
-        let changed = if self.select_all_docx {
-            package.model.set_all_run_font_sizes(half_points)
-        } else if let Some(fragment_id) = self.selected_fragment_id {
-            let needs_change = package
-                .model
-                .fragment(fragment_id)
-                .is_some_and(|f| f.font_size_half_points != Some(half_points));
-            needs_change && package.model.set_run_font_size(fragment_id, half_points)
-        } else {
-            false
-        };
-        if changed {
-            self.undo_stack.push(before);
-            if self.undo_stack.len() > 100 {
-                self.undo_stack.remove(0);
-            }
-            self.redo_stack.clear();
+        self.docx_typing = None;
+        self.redo_stack.clear();
+        if !continues {
+            push_bounded(&mut self.undo_stack, before);
         }
+        self.status = tr!(
+            "Форматирование DOCX изменено; доступна отмена",
+            "DOCX formatting changed; Undo available"
+        )
+        .into();
     }
 
     fn workbook_snapshot(&self) -> Option<WorkbookSnapshot> {
@@ -2942,10 +3116,7 @@ impl NotOfficeApp {
         if before == after {
             return;
         }
-        if self.workbook_undo.len() >= 100 {
-            self.workbook_undo.remove(0);
-        }
-        self.workbook_undo.push(before);
+        push_bounded(&mut self.workbook_undo, before);
         self.workbook_redo.clear();
     }
 
@@ -2981,6 +3152,8 @@ impl NotOfficeApp {
 
     fn undo(&mut self) {
         self.flush_workbook_edit();
+        self.docx_typing = None;
+        self.text_typing = None;
         if self.docx.is_some() {
             let Some(previous) = self.undo_stack.pop() else {
                 return;
@@ -3019,6 +3192,8 @@ impl NotOfficeApp {
 
     fn redo(&mut self) {
         self.flush_workbook_edit();
+        self.docx_typing = None;
+        self.text_typing = None;
         if self.docx.is_some() {
             let Some(next) = self.redo_stack.pop() else {
                 return;
@@ -3062,10 +3237,12 @@ impl NotOfficeApp {
         if before == document.text {
             return;
         }
-        if self.text_undo.len() >= 100 {
-            self.text_undo.remove(0);
+        let typed = typed_character(&before, &document.text);
+        let continues = typed.is_some() && typed == self.text_typing;
+        self.text_typing = typed.map(|position| position + 1);
+        if !continues {
+            push_bounded(&mut self.text_undo, before);
         }
-        self.text_undo.push(before);
         self.text_redo.clear();
     }
 
@@ -4204,7 +4381,17 @@ impl NotOfficeApp {
                 }
                 if isolated {
                     match open_docx_isolated(&path) {
-                        Ok(reloaded) => self.docx = Some(reloaded),
+                        Ok(reloaded) => {
+                            let package = self.docx.as_mut().expect("saved above");
+                            if !package.adopt_saved(reloaded) {
+                                self.status = tr!(
+                                    "Файл сохранён, но его содержимое отличается от открытого документа; проверьте файл",
+                                    "File was saved, but its content differs from the open document; check the file"
+                                )
+                                .into();
+                                return false;
+                            }
+                        }
                         Err(error) => {
                             self.status = tfm!(
                                 "Файл сохранён, но повторное открытие не удалось: {error}",
@@ -4807,6 +4994,7 @@ impl NotOfficeApp {
         let previous_zoom = self.zoom;
         let previous_theme = self.theme;
         self.handle_docx_selection_shortcuts(ctx);
+        self.handle_spreadsheet_select_all(ctx);
         self.apply_ctrl_wheel_document_zoom(ctx);
         self.shell_command_bar(ctx);
         self.shell_document_strip(ctx);
@@ -4878,6 +5066,9 @@ impl NotOfficeApp {
             package.model.fonts.clone()
         });
 
+        self.refocus_docx(ctx);
+        let mut docx_hits = Vec::new();
+        let mut docx_leave = None;
         let document_panel = egui::CentralPanel::default().show(ctx, |ui| {
             if self.decision_pending() {
                 ui.disable();
@@ -4910,7 +5101,9 @@ impl NotOfficeApp {
                             self.select_all_text = false;
                         }
                         let size = ui.available_size().max(egui::vec2(100.0, 300.0));
-                        let editor_rows = ((size.y / (18.0 * self.zoom)).floor() as usize).max(4);
+                        let font = egui::FontId::monospace(14.0 * self.zoom);
+                        let row_height = ui.fonts(|fonts| fonts.row_height(&font));
+                        let editor_rows = ((size.y / row_height) as usize).max(4);
                         let output = ui
                             .allocate_ui_with_layout(
                                 size,
@@ -4919,7 +5112,7 @@ impl NotOfficeApp {
                                     ui.set_min_height(size.y);
                                     egui::TextEdit::multiline(&mut document.text)
                                         .id(id)
-                                        .font(egui::FontId::monospace(14.0 * self.zoom))
+                                        .font(font)
                                         .text_color(ui_theme::text_ink())
                                         .desired_width(size.x)
                                         .desired_rows(editor_rows)
@@ -5140,10 +5333,9 @@ impl NotOfficeApp {
                                                                     .clone(),
                                                                 scroll_to_match: self
                                                                     .search_scroll_requested,
-                                                                selected_fragment_id: &mut self
-                                                                    .selected_fragment_id,
-                                                                select_all_docx: &mut self
-                                                                    .select_all_docx,
+                                                                selection: &mut self.docx_selection,
+                                                                hits: &mut docx_hits,
+                                                                leave: &mut docx_leave,
                                                                 editor_generation: self
                                                                     .docx_editor_generation,
                                                                 focus_pending: &mut self
@@ -5264,6 +5456,7 @@ impl NotOfficeApp {
             }
         });
         self.document_view_rect = Some(document_panel.response.rect);
+        self.connect_docx_paragraphs(ctx, &docx_hits, docx_leave);
         self.search_scroll_requested = false;
         if let Some(before_edit) = before_edit {
             self.record_docx_edit(before_edit);

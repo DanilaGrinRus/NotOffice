@@ -36,7 +36,10 @@ impl PdfView {
         let previous = self.selected;
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(self.selected > 0, egui::Button::new("◀ Previous page"))
+                .add_enabled(
+                    self.selected > 0,
+                    egui::Button::new(liteoffice::tr!("◀ Предыдущая страница", "◀ Previous page")),
+                )
                 .clicked()
             {
                 self.selected -= 1;

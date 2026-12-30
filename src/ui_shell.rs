@@ -10,6 +10,7 @@ use crate::ui_theme as theme;
 use crate::ui_theme::Icon;
 use eframe::egui;
 use egui::{Align, Color32, Layout, RichText, Sense, Stroke, Vec2};
+use liteoffice::docx::FormatChange;
 use liteoffice::text_document::TextKind;
 use liteoffice::{tfm, tr};
 
@@ -225,9 +226,11 @@ impl NotOfficeApp {
                     {
                         self.print_document();
                     }
-                    self.recent_menu_button(ui);
-                    // A narrow window has no room for this wide button next to the
-                    // zoom controls; the File menu always offers the command.
+                    // A narrow window has no room for these buttons next to the
+                    // zoom controls; the File menu always offers both commands.
+                    if ui.available_width() > 420.0 {
+                        self.recent_menu_button(ui);
+                    }
                     if ui.available_width() > 520.0
                         && ui
                         .add_enabled(
@@ -655,7 +658,7 @@ impl NotOfficeApp {
             }
             if ui
                 .add_enabled(
-                    self.has_document() && self.pdf.is_none() && self.text.is_none(),
+                    self.has_document() && self.pdf.is_none() && self.legacy_doc.is_none(),
                     egui::Button::new(tr!("Заменить…", "Replace…")).shortcut_text("Ctrl+H"),
                 )
                 .clicked()
@@ -668,13 +671,15 @@ impl NotOfficeApp {
             }
             if ui
                 .add_enabled(
-                    self.docx.is_some() || self.text.is_some(),
+                    self.docx.is_some() || self.text.is_some() || self.spreadsheet.is_some(),
                     egui::Button::new(tr!("Выделить всё", "Select all")).shortcut_text("Ctrl+A"),
                 )
                 .clicked()
             {
                 if self.docx.is_some() {
-                    self.select_all_docx = true;
+                    self.select_all_docx();
+                } else if self.spreadsheet.is_some() {
+                    self.select_all_cells();
                 } else {
                     self.select_all_text = true;
                 }
@@ -682,24 +687,26 @@ impl NotOfficeApp {
             }
             if self.legacy_doc.is_some() || self.spreadsheet.is_some() {
                 ui.separator();
-                if ui
-                    .button(tr!("Редактировать как DOCX…", "Edit as DOCX…"))
-                    .clicked()
+                if self.legacy_doc.is_some()
+                    && ui
+                        .button(tr!("Редактировать как DOCX…", "Edit as DOCX…"))
+                        .clicked()
                 {
                     self.request_legacy_edit();
                     ui.close_menu();
                 }
-                if ui
-                    .add_enabled(
-                        self.spreadsheet
-                            .as_ref()
-                            .is_some_and(|book| book.editor.is_none()),
-                        egui::Button::new(tr!(
-                            "Править значения как копию XLSX…",
-                            "Edit values as XLSX copy…"
-                        )),
-                    )
-                    .clicked()
+                if self.spreadsheet.is_some()
+                    && ui
+                        .add_enabled(
+                            self.spreadsheet
+                                .as_ref()
+                                .is_some_and(|book| book.editor.is_none()),
+                            egui::Button::new(tr!(
+                                "Править значения как копию XLSX…",
+                                "Edit values as XLSX copy…"
+                            )),
+                        )
+                        .clicked()
                 {
                     self.edit_workbook_copy();
                     ui.close_menu();
@@ -905,6 +912,8 @@ impl NotOfficeApp {
         }
         if let Some(document) = &self.text {
             let has_text = !document.text.is_empty();
+            let format = document.format;
+            let is_rtf = document.kind == liteoffice::text_document::TextKind::Rtf;
             if ui
                 .add_enabled(
                     has_text,
@@ -928,6 +937,17 @@ impl NotOfficeApp {
                     "TXT, MD и RTF не хранят шрифт. Кегль доступен для DOCX; для текста используйте масштаб.",
                     "TXT, MD and RTF do not store a font. Font size is available for DOCX; use zoom for text."
                 ));
+            if !is_rtf {
+                ui.label(
+                    RichText::new(format.encoding_name())
+                        .size(10.5)
+                        .color(theme::faint()),
+                )
+                .on_hover_text(tr!(
+                    "Кодировка файла; при сохранении остаётся прежней",
+                    "File encoding; kept when saving"
+                ));
+            }
         }
         if self.spreadsheet.is_some() {
             self.strip_sheet_controls(ui);
@@ -998,173 +1018,168 @@ impl NotOfficeApp {
     }
 
     fn strip_font_controls(&mut self, ui: &mut egui::Ui) {
-        let (shown_size, shown_format, has_selection) = match self.docx.as_ref() {
-            Some(package) => {
-                let shown = if self.select_all_docx {
-                    package.model.common_font_size()
-                } else {
-                    self.selected_fragment_id
-                        .and_then(|id| package.model.fragment(id))
-                        .and_then(|fragment| fragment.size_half_points())
-                };
-                (
-                    shown,
-                    if self.select_all_docx {
-                        package.model.common_run_format().unwrap_or_default()
-                    } else {
-                        self.selected_fragment_id
-                            .and_then(|id| package.model.fragment(id))
-                            .map(|fragment| fragment.format)
-                            .unwrap_or_default()
-                    },
-                    self.select_all_docx || self.selected_fragment_id.is_some(),
-                )
-            }
-            None => (None, Default::default(), false),
+        let Some(package) = self.docx.as_ref() else {
+            return;
         };
-        if !has_selection {
+        let target = self
+            .docx_selection
+            .and_then(|selection| selection.target(&package.model));
+        let everything = self.all_docx_selected();
+        ui.label(
+            RichText::new(tr!("Шрифт", "Font"))
+                .size(10.5)
+                .color(theme::faint()),
+        );
+        if let Some((start, end)) = target {
+            let (size, format) = package.model.range_format(start, end);
+            self.strip_size_control(ui, size);
+            let mut change = FormatChange::default();
+            for (on, label, hint, property) in [
+                (
+                    format.bold,
+                    RichText::new("B").strong(),
+                    tr!("Жирный", "Bold"),
+                    &mut change.bold,
+                ),
+                (
+                    format.italic,
+                    RichText::new("I").italics(),
+                    tr!("Курсив", "Italic"),
+                    &mut change.italic,
+                ),
+                (
+                    format.underline,
+                    RichText::new("U").underline(),
+                    tr!("Подчёркнутый", "Underline"),
+                    &mut change.underline,
+                ),
+                (
+                    format.strike,
+                    RichText::new("S").strikethrough(),
+                    tr!("Зачёркнутый", "Strikethrough"),
+                    &mut change.strike,
+                ),
+            ] {
+                if ui.selectable_label(on, label).on_hover_text(hint).clicked() {
+                    *property = Some(!on);
+                }
+            }
+            if change != FormatChange::default() {
+                self.format_docx_selection(change, false);
+                self.docx_refocus = true;
+            }
+        } else {
             self.font_input_id = None;
-            ui.label(
-                RichText::new(tr!("Шрифт", "Font"))
-                    .size(10.5)
-                    .color(theme::faint()),
-            );
             ui.label(RichText::new("—").size(11.0).color(theme::faint()))
                 .on_hover_text(tr!(
-                    "Выделите текст в документе, чтобы изменить кегль",
-                    "Select text in the document to change its size"
+                    "Выделите текст или поставьте курсор в слово, чтобы изменить кегль",
+                    "Select text or put the caret in a word to change its size"
                 ));
-        } else {
-            let mut target = shown_size.unwrap_or(24);
-            let mut apply = None;
-            ui.label(
-                RichText::new(tr!("Шрифт", "Font"))
-                    .size(10.5)
-                    .color(theme::faint()),
-            );
-            if ui
-                .add(
-                    theme::IconButton::new(
-                        Icon::Minus,
-                        tr!("Уменьшить кегль", "Decrease font size"),
-                    )
-                    .small(),
-                )
-                .clicked()
-            {
-                apply = Some(target.saturating_sub(2).max(12));
-                target = target.saturating_sub(2).max(12);
-            }
-            let mut points = target as f32 / 2.0;
-            let input = ui.add(
-                egui::DragValue::new(&mut points)
-                    .range(6.0..=72.0)
-                    .speed(0.5)
-                    .suffix(" pt"),
-            );
-            self.font_input_id = Some(input.id);
-            if input.clicked() {
-                self.docx_focus_pending = false;
-            }
-            if input.changed() {
-                let half_points = (points * 2.0).round().clamp(12.0, 144.0) as u16;
-                apply = Some(half_points);
-            }
-            if ui
-                .add(
-                    theme::IconButton::new(
-                        Icon::Plus,
-                        tr!("Увеличить кегль", "Increase font size"),
-                    )
-                    .small(),
-                )
-                .clicked()
-            {
-                apply = Some(target.saturating_add(2).min(144));
-            }
-            if let Some(size) = apply {
-                self.change_font_size(size);
+        }
+        if self.docx_selection.is_some() {
+            for (label, hint, numbered) in [
+                ("•", tr!("Маркированный список", "Bulleted list"), false),
+                ("1.", tr!("Нумерованный список", "Numbered list"), true),
+            ] {
+                if ui
+                    .add(egui::Button::new(label).frame(false))
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    self.toggle_docx_list(numbered);
+                    self.docx_refocus = true;
+                }
             }
         }
-        if has_selection {
-            let mut next_format = shown_format;
-            let mut format_changed = false;
-            if ui
-                .selectable_label(shown_format.bold, RichText::new("B").strong())
-                .on_hover_text(tr!("Жирный", "Bold"))
-                .clicked()
-            {
-                next_format.bold = !next_format.bold;
-                format_changed = true;
-            }
-            if ui
-                .selectable_label(shown_format.italic, RichText::new("I").italics())
-                .on_hover_text(tr!("Курсив", "Italic"))
-                .clicked()
-            {
-                next_format.italic = !next_format.italic;
-                format_changed = true;
-            }
-            if ui
-                .selectable_label(shown_format.underline, RichText::new("U").underline())
-                .on_hover_text(tr!("Подчёркнутый", "Underline"))
-                .clicked()
-            {
-                next_format.underline = !next_format.underline;
-                format_changed = true;
-            }
-            if ui
-                .selectable_label(shown_format.strike, RichText::new("S").strikethrough())
-                .on_hover_text(tr!("Зачёркнутый", "Strikethrough"))
-                .clicked()
-            {
-                next_format.strike = !next_format.strike;
-                format_changed = true;
-            }
-            if format_changed {
-                self.change_docx_run_format(next_format);
-            }
-        }
-        if has_selection {
-            if ui
-                .add(egui::Button::new("•").frame(false))
-                .on_hover_text(tr!("Маркированный список", "Bulleted list"))
-                .clicked()
-            {
-                self.toggle_docx_list(false);
-            }
-            if ui
-                .add(egui::Button::new("1.").frame(false))
-                .on_hover_text(tr!("Нумерованный список", "Numbered list"))
-                .clicked()
-            {
-                self.toggle_docx_list(true);
-            }
-        }
-        if !self.select_all_docx
-            && ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(tr!("Выделить всё", "Select all"))
-                            .size(10.5)
-                            .color(theme::muted()),
-                    )
-                    .frame(false),
-                )
-                .on_hover_text(tr!(
-                    "Выделить все абзацы (Ctrl+A при фокусе на документе)",
-                    "Select every paragraph (Ctrl+A while the document has focus)"
-                ))
-                .clicked()
-        {
-            self.select_all_docx = true;
-        }
-        if self.select_all_docx {
+        if everything {
             ui.label(
                 RichText::new(tr!("весь текст", "all text"))
                     .size(10.5)
                     .color(theme::accent()),
             );
+        } else if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(tr!("Выделить всё", "Select all"))
+                        .size(10.5)
+                        .color(theme::muted()),
+                )
+                .frame(false),
+            )
+            .on_hover_text(tr!(
+                "Выделить все абзацы (Ctrl+A при фокусе на документе)",
+                "Select every paragraph (Ctrl+A while the document has focus)"
+            ))
+            .clicked()
+        {
+            self.select_all_docx();
+        }
+    }
+
+    /// Font size of the selection. Mixed sizes start from 12 pt.
+    fn strip_size_control(&mut self, ui: &mut egui::Ui, size: Option<u16>) {
+        let current = size.unwrap_or(24);
+        let mut apply = None;
+        if ui
+            .add(
+                theme::IconButton::new(Icon::Minus, tr!("Уменьшить кегль", "Decrease font size"))
+                    .small(),
+            )
+            .clicked()
+        {
+            apply = Some(current.saturating_sub(2).max(12));
+            self.docx_refocus = true;
+        }
+        let mut points = f32::from(current) / 2.0;
+        // Typing "14" must not pass through 1 pt, so the value is taken on
+        // Enter or when the field loses focus.
+        let input = ui.add(
+            egui::DragValue::new(&mut points)
+                .range(6.0..=72.0)
+                .speed(0.5)
+                .update_while_editing(false)
+                .suffix(" pt"),
+        );
+        self.font_input_id = Some(input.id);
+        if input.clicked() {
+            self.docx_focus_pending = false;
+        }
+        if input.changed() {
+            apply = Some((points * 2.0).round().clamp(12.0, 144.0) as u16);
+        } else if input.has_focus() {
+            self.size_target = self.docx_selection;
+        } else {
+            self.size_target = None;
+        }
+        // Consumed: the document gets the focus in this frame and would put a
+        // line break in place of the selection.
+        if input.lost_focus()
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        {
+            self.docx_refocus = true;
+        }
+        if ui
+            .add(
+                theme::IconButton::new(Icon::Plus, tr!("Увеличить кегль", "Increase font size"))
+                    .small(),
+            )
+            .clicked()
+        {
+            apply = Some(current.saturating_add(2).min(144));
+            self.docx_refocus = true;
+        }
+        if input.drag_started() {
+            self.size_drag_recorded = false;
+        }
+        if let Some(size) = apply {
+            // One drag is one undo step.
+            let continues = input.dragged() && self.size_drag_recorded;
+            let change = FormatChange {
+                size: Some(size),
+                ..Default::default()
+            };
+            self.format_docx_selection(change, continues);
+            self.size_drag_recorded = input.dragged();
         }
     }
 
