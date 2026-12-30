@@ -1,0 +1,12 @@
+# Small replacement for the `ab_glyph` crate that epaint depends on.
+# The original reads fonts with `ttf-parser`, which is no longer maintained;
+# this one uses `skrifa` and has only what epaint calls.
+[package]
+name = "ab_glyph"
+version = "0.2.33"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+skrifa = { version = "0.49", default-features = false, features = ["std"] }

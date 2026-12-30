@@ -34,6 +34,7 @@ eframe = { version = "0.33", default-features = false, features = ["default_font
 tempfile = "3.13"
 
 [patch.crates-io]
+ab_glyph = { path = "vendor/ab_glyph" }
 webbrowser = { path = "vendor/webbrowser" }
 
 [profile.release]

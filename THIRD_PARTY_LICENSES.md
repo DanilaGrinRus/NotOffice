@@ -27,6 +27,7 @@
 | Крейт | Лицензия | Примечание |
 |---|---|---|
 | `eframe` | MIT OR Apache-2.0 | GUI |
+| `skrifa` | MIT OR Apache-2.0 | чтение шрифтов (в `vendor/ab_glyph`) |
 | `rfd` | MIT | системные диалоги |
 | `quick-xml` | MIT | XML |
 | `zip` | MIT | ZIP |

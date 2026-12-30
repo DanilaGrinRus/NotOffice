@@ -2922,10 +2922,27 @@ fn write_run_properties(
             change.push(event);
         }
     }
-    writer.write_event(Event::Start(BytesStart::new("w:rPr")))?;
+    // Children with their place in the schema; new ones go where they belong.
+    let mut children: Vec<(usize, Vec<Event<'_>>)> = Vec::new();
+    let mut depth = 0usize;
     for event in copied {
-        writer.write_event(event.borrow())?;
+        depth -= usize::from(matches!(event, Event::End(_)));
+        match (event, children.last_mut()) {
+            (Event::Start(e) | Event::Empty(e), _) if depth == 0 => {
+                let place = run_property_place(e.name().as_ref());
+                children.push((place, vec![event.borrow()]));
+            }
+            (_, Some((_, child))) => child.push(event.borrow()),
+            (_, None) => {}
+        }
+        depth += usize::from(matches!(event, Event::Start(_)));
     }
+    let mut insert = |element: BytesStart<'static>| {
+        let place = run_property_place(element.name().as_ref());
+        let after = children.iter().position(|(other, _)| *other > place);
+        let at = after.unwrap_or(children.len());
+        children.insert(at, (place, vec![Event::Empty(element)]));
+    };
     for (index, enabled) in wanted.into_iter().flatten().enumerate() {
         if kept[index] || !(enabled || write_off[index]) {
             continue;
@@ -2939,18 +2956,60 @@ fn write_run_properties(
             (_, false) => element.push_attribute(("w:val", "0")),
             (_, true) => {}
         }
-        writer.write_event(Event::Empty(element))?;
+        insert(element);
     }
     if let Some(size) = edit.size {
         let mut element = BytesStart::new("w:sz");
         element.push_attribute(("w:val", size.to_string().as_str()));
-        writer.write_event(Event::Empty(element))?;
+        insert(element);
+    }
+    writer.write_event(Event::Start(BytesStart::new("w:rPr")))?;
+    for event in children.into_iter().flat_map(|(_, child)| child) {
+        writer.write_event(event)?;
     }
     for event in change {
         writer.write_event(event.borrow())?;
     }
     writer.write_event(Event::End(BytesEnd::new("w:rPr")))?;
     Ok(())
+}
+
+/// Position of a child of `w:rPr` in the schema. Unknown ones stay last.
+fn run_property_place(name: &[u8]) -> usize {
+    const ORDER: [&str; 30] = [
+        "w:rStyle",
+        "w:rFonts",
+        "w:b",
+        "w:bCs",
+        "w:i",
+        "w:iCs",
+        "w:caps",
+        "w:smallCaps",
+        "w:strike",
+        "w:dstrike",
+        "w:outline",
+        "w:shadow",
+        "w:emboss",
+        "w:imprint",
+        "w:noProof",
+        "w:snapToGrid",
+        "w:vanish",
+        "w:webHidden",
+        "w:color",
+        "w:spacing",
+        "w:w",
+        "w:kern",
+        "w:position",
+        "w:sz",
+        "w:szCs",
+        "w:highlight",
+        "w:u",
+        "w:effect",
+        "w:bdr",
+        "w:shd",
+    ];
+    let known = ORDER.iter().position(|known| known.as_bytes() == name);
+    known.unwrap_or(ORDER.len())
 }
 
 #[cfg(test)]
@@ -3720,7 +3779,7 @@ mod tests {
         assert!(set_format(&mut model, 0, format));
         let output = rewrite(xml.as_bytes(), &model).unwrap();
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains(r#"<w:rPr><w:b w:val="0"/><w:u w:val="dotted"/><w:strike/><w:rPrChange><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr>"#), "{output}");
+        assert!(output.contains(r#"<w:rPr><w:b w:val="0"/><w:strike/><w:u w:val="dotted"/><w:rPrChange><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr>"#), "{output}");
         // Switching off bold must hold even where the style is bold.
         let xml = body("<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>X</w:t></w:r></w:p>");
         let mut model = parse_document_xml(xml.as_bytes()).unwrap();
@@ -4284,5 +4343,25 @@ mod tests {
             "{xml}"
         );
         assert_eq!(xml.matches("<w:ruby>").count(), 1);
+    }
+
+    #[test]
+    fn new_character_properties_take_their_place_in_the_schema() {
+        let (_folder, mut package) = package_with(
+            r#"<w:p><w:r><w:rPr><w:rStyle w:val="S"/><w:i/><w:color w:val="FF0000"/><w:shd w:val="clear"><w:x/></w:shd><w:lang w:val="ru-RU"/><w:rPrChange><w:rPr><w:b/></w:rPr></w:rPrChange></w:rPr><w:t>Текст</w:t></w:r></w:p>"#,
+            &[],
+        );
+        let format = RunFormat {
+            bold: true,
+            italic: true,
+            underline: true,
+            ..Default::default()
+        };
+        let fragment = &mut package.model.paragraphs[0].fragments[0];
+        fragment.format = format;
+        fragment.font_size_half_points = Some(30);
+        let xml = saved_xml(&mut package);
+        let expected = r#"<w:rStyle w:val="S"/><w:b/><w:i/><w:color w:val="FF0000"/><w:sz w:val="30"/><w:u w:val="single"/><w:shd w:val="clear"><w:x/></w:shd><w:lang w:val="ru-RU"/><w:rPrChange>"#;
+        assert!(xml.contains(expected), "{xml}");
     }
 }

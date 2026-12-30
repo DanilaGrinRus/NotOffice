@@ -1918,3 +1918,26 @@ fn copied_text(output: &egui::FullOutput) -> String {
         })
         .unwrap_or_default()
 }
+
+#[test]
+fn a_size_typed_before_clicking_another_cell_goes_to_the_old_selection() {
+    for escape in [false, true] {
+        let mut screen = sheet_screen(3);
+        let cell = screen.find("0").center();
+        screen.click(cell);
+        let size = screen.find("12").center();
+        screen.click(size);
+        screen.key(egui::Key::A, COMMAND);
+        screen.type_text("20");
+        if escape {
+            screen.key(egui::Key::Escape, Default::default());
+        }
+        let other = screen.find("21").center();
+        screen.click(other);
+        let book = screen.app.spreadsheet.as_ref().unwrap();
+        assert_eq!(book.selected_cell, Some((2, 1)));
+        let sizes: Vec<_> = book.formats.iter().map(|(key, f)| (*key, f.size)).collect();
+        let expected = if escape { vec![] } else { vec![((0, 0, 0), 20)] };
+        assert_eq!(sizes, expected, "escape {escape}");
+    }
+}

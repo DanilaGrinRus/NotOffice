@@ -20,6 +20,7 @@ pub struct SpreadsheetDocument {
     /// Set by the explicit Paste range action; consumed by the shell.
     pub range_paste_requested: bool,
     pub selection: TableSelection,
+    size_edit: Option<SizeEdit>,
     pub range_drag_start: Option<(usize, usize)>,
     pub last_fill: Option<(usize, usize, usize, usize, usize)>,
     pub horizontal_offset: f32,
@@ -63,6 +64,15 @@ pub enum TableClipboard {
     Row(Vec<String>),
     Column(Vec<String>),
     Range(Vec<Vec<String>>),
+}
+
+/// The size field while a number is typed into it.
+struct SizeEdit {
+    field: egui::Id,
+    shown: u16,
+    sheet: usize,
+    cell: Option<(usize, usize)>,
+    selection: TableSelection,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -691,6 +701,25 @@ impl SpreadsheetDocument {
         true
     }
 
+    /// A click on another cell takes the focus after the size field was drawn;
+    /// the number typed until then belongs to the cells selected before.
+    fn finish_size_edit(&mut self, ui: &egui::Ui, edit: SizeEdit) -> bool {
+        let typed = ui.data_mut(|data| data.remove_temp::<String>(edit.field));
+        let size = typed.and_then(|text| text.trim().parse::<u16>().ok());
+        let Some(size) = size.map(|size| size.clamp(6, 72)) else {
+            return false;
+        };
+        let escaped = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        if escaped || size == edit.shown || self.selected_sheet != edit.sheet {
+            return false;
+        }
+        let current = (self.selected_cell, self.selection);
+        (self.selected_cell, self.selection) = (edit.cell, edit.selection);
+        let changed = self.format_selection(|cell| cell.size = size);
+        (self.selected_cell, self.selection) = current;
+        changed
+    }
+
     pub fn set_selection_fill(&mut self, fill: Option<[u8; 3]>) -> bool {
         self.format_selection(|format| format.fill = fill)
     }
@@ -945,6 +974,17 @@ impl SpreadsheetDocument {
             // The field also reports every typed digit as a change of its text.
             if input.changed() && format.size != shown {
                 changed |= self.format_selection(|cell| cell.size = format.size);
+            }
+            if input.has_focus() {
+                self.size_edit = Some(SizeEdit {
+                    field: input.id,
+                    shown,
+                    sheet: self.selected_sheet,
+                    cell: self.selected_cell,
+                    selection: self.selection,
+                });
+            } else if let Some(edit) = self.size_edit.take().filter(|_| !input.changed()) {
+                changed |= self.finish_size_edit(ui, edit);
             }
             if ui
                 .add(egui::Checkbox::without_text(&mut format.bold))
