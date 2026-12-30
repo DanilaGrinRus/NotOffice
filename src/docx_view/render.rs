@@ -4,11 +4,12 @@ use super::layout::{
     spaced_line_height, table_column_widths, twips_to_pixels, FlowBlock, ParagraphBox,
     PIXELS_PER_POINT,
 };
+use super::selection::{DocxSelection, Leave, ParagraphHit, Step};
 use crate::tr;
 use eframe::egui;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 use liteoffice::docx::{
-    DocumentModel, Paragraph, ParagraphAlignment, ParagraphLayout, RunFormat, TableRow,
+    DocPosition, DocumentModel, Paragraph, ParagraphAlignment, ParagraphLayout, RunFormat, TableRow,
 };
 use liteoffice::search::{self, Hit as SearchHit, Target as SearchTarget};
 use std::ops::Range;
@@ -42,15 +43,17 @@ pub(crate) struct ParagraphRenderOptions<'a> {
     pub(crate) query: &'a str,
     pub(crate) current_match: Option<SearchHit>,
     pub(crate) scroll_to_match: bool,
-    pub(crate) selected_fragment_id: &'a mut Option<usize>,
-    pub(crate) select_all_docx: &'a mut bool,
+    pub(crate) selection: &'a mut Option<DocxSelection>,
+    /// Paragraphs drawn in this frame, for selecting across editors.
+    pub(crate) hits: &'a mut Vec<ParagraphHit>,
+    pub(crate) leave: &'a mut Option<Leave>,
     pub(crate) editor_generation: u64,
     pub(crate) focus_pending: &'a mut bool,
     pub(crate) reveal_focused: bool,
 }
 
-pub(crate) fn docx_editor_id(generation: u64, fragment_id: usize) -> egui::Id {
-    egui::Id::new(("liteoffice-docx-text", generation, fragment_id))
+pub(crate) fn docx_editor_id(generation: u64, paragraph_key: usize) -> egui::Id {
+    egui::Id::new(("liteoffice-docx-text", generation, paragraph_key))
 }
 
 fn color(rgb: Option<[u8; 3]>) -> egui::Color32 {
@@ -70,7 +73,7 @@ fn text_format(
 ) -> TextFormat {
     let (family, italics) = family(ctx, document_face(options.fonts, font), format);
     let font_id = egui::FontId::new(points * PIXELS_PER_POINT * options.zoom, family);
-    let natural = ctx.fonts(|fonts| fonts.row_height(&font_id));
+    let natural = ctx.fonts_mut(|fonts| fonts.row_height(&font_id));
     let color = color(rgb);
     let line = |enabled| {
         if enabled {
@@ -92,11 +95,17 @@ fn text_format(
 
 /// Move glyphs horizontally, together with everything already tessellated for
 /// them: egui positions the caret from glyphs but paints from the mesh.
-fn shift_row(row: &mut egui::epaint::text::Row, shifts: &[f32]) {
-    debug_assert_eq!(row.glyphs.len(), shifts.len());
+fn shift_row(placed: &mut egui::epaint::text::PlacedRow, shifts: &[f32]) {
+    debug_assert_eq!(placed.glyphs.len(), shifts.len());
     let (Some(first), Some(last)) = (shifts.first().copied(), shifts.last().copied()) else {
         return;
     };
+    // The row as a whole takes the first shift, its glyphs only the rest.
+    placed.pos.x += first;
+    if shifts.iter().all(|shift| *shift == first) {
+        return;
+    }
+    let row = Arc::make_mut(&mut placed.row);
     let starts: Vec<f32> = row.glyphs.iter().map(|glyph| glyph.pos.x).collect();
     let glyph_vertices = row.visuals.glyph_vertex_range.clone();
     // Underlines and highlights are not tied to a glyph: follow the glyph they
@@ -104,23 +113,48 @@ fn shift_row(row: &mut egui::epaint::text::Row, shifts: &[f32]) {
     for (index, vertex) in row.visuals.mesh.vertices.iter_mut().enumerate() {
         if !glyph_vertices.contains(&index) {
             let glyph = starts.partition_point(|start| *start <= vertex.pos.x + 0.01);
-            vertex.pos.x += shifts[glyph.saturating_sub(1)];
+            vertex.pos.x += shifts[glyph.saturating_sub(1)] - first;
         }
     }
-    let mut vertex = glyph_vertices.start;
     for (glyph, shift) in row.glyphs.iter_mut().zip(shifts) {
-        glyph.pos.x += shift;
+        glyph.pos.x += shift - first;
         if !glyph.uv_rect.is_nothing() {
-            let end = (vertex + 4).min(glyph_vertices.end);
-            for vertex in &mut row.visuals.mesh.vertices[vertex..end] {
-                vertex.pos.x += shift;
+            let start = glyph.first_vertex as usize;
+            for vertex in &mut row.visuals.mesh.vertices[start..start + 4] {
+                vertex.pos.x += shift - first;
             }
-            vertex = end;
         }
     }
-    row.rect.min.x += first;
-    row.rect.max.x += last;
+    row.size.x += last - first;
     row.visuals.mesh_bounds = row.visuals.mesh.calc_bounds();
+}
+
+/// egui underlines at the bottom of the line, which is far away from the text
+/// when the document has larger line spacing. Word stays below the baseline.
+fn raise_underlines(galley: Arc<egui::Galley>, pixels_per_point: f32) -> Arc<egui::Galley> {
+    let mut sections = galley.job.sections.iter();
+    if !sections.any(|section| section.format.underline != egui::Stroke::NONE) {
+        return galley;
+    }
+    let mut galley = Arc::unwrap_or_clone(galley);
+    for placed in &mut galley.rows {
+        let row = Arc::make_mut(&mut placed.row);
+        let glyphs = &row.glyphs;
+        let after_glyphs = row.visuals.glyph_vertex_range.end;
+        for vertex in &mut row.visuals.mesh.vertices[after_glyphs..] {
+            let index = glyphs.partition_point(|glyph| glyph.pos.x <= vertex.pos.x - 0.01);
+            let Some(glyph) = glyphs.get(index.saturating_sub(1)) else {
+                continue;
+            };
+            // A line through the text is above the baseline and stays there.
+            let distance = glyph.logical_rect().bottom() - glyph.pos.y;
+            let raise = distance - 0.12 * glyph.font_height;
+            if raise > 0.0 && vertex.pos.y > glyph.pos.y + 0.5 * distance {
+                vertex.pos.y -= (raise * pixels_per_point).round() / pixels_per_point;
+            }
+        }
+    }
+    Arc::new(galley)
 }
 
 /// Apply alignment, hanging indents and tab stops, which egui cannot combine
@@ -159,14 +193,14 @@ fn align_rows(
                 _ => 0.0,
             } + hanging;
             if row.glyphs.is_empty() {
-                row.rect = row.rect.translate(egui::vec2(round(shift), 0.0));
+                row.pos.x += round(shift);
             } else {
                 let shifts = vec![round(shift); row.glyphs.len()];
                 shift_row(row, &shifts);
             }
             continue;
         };
-        let row_end = last_glyph.pos.x + last_glyph.size.x;
+        let row_end = last_glyph.pos.x + last_glyph.size().x;
         let free = (geometry.wrap_width() - row_end).max(0.0);
         let mut shifts = Vec::with_capacity(row.glyphs.len());
         let mut shift = hanging;
@@ -210,7 +244,7 @@ fn align_rows(
                         let step = tabs.last().copied().unwrap_or(48.0).max(1.0);
                         ((start + 1.0) / step).ceil() * step
                     });
-                let extra = stop - start - glyph.size.x;
+                let extra = stop - start - glyph.size().x;
                 // A stop that would push text off the page is ignored.
                 if extra <= tab_space {
                     shift += extra;
@@ -223,11 +257,11 @@ fn align_rows(
     galley.rect = galley
         .rows
         .iter()
-        .fold(egui::Rect::NOTHING, |rect, row| rect.union(row.rect));
+        .fold(egui::Rect::NOTHING, |rect, row| rect.union(row.rect()));
     galley.rect.min.x = 0.0;
     galley.rect.max.x = galley.rect.max.x.max(geometry.width);
     galley.mesh_bounds = galley.rows.iter().fold(egui::Rect::NOTHING, |rect, row| {
-        rect.union(row.visuals.mesh_bounds)
+        rect.union(row.visuals.mesh_bounds.translate(row.pos.to_vec2()))
     });
     Arc::new(galley)
 }
@@ -239,12 +273,7 @@ pub(crate) fn block_has_editor(
     generation: u64,
     id: egui::Id,
 ) -> bool {
-    let matches = |index: &usize| {
-        model.paragraphs[*index]
-            .fragments
-            .first()
-            .is_some_and(|fragment| docx_editor_id(generation, fragment.id) == id)
-    };
+    let matches = |index: &usize| docx_editor_id(generation, model.paragraphs[*index].key) == id;
     match block {
         FlowBlock::Paragraph(index) => matches(index),
         FlowBlock::TableRow { row, .. } => row.cells.iter().flatten().any(matches),
@@ -287,11 +316,10 @@ fn render_paragraph_contents(
         mark.format,
         mark.color,
     );
-    let mark_height = mark_format.line_height.unwrap_or(0.0);
     let label = paragraph.layout.label.as_ref().map(|label| {
         let mut job = LayoutJob::default();
-        job.append(label, 0.0, mark_format);
-        ui.fonts(|fonts| fonts.layout_job(job))
+        job.append(label, 0.0, mark_format.clone());
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
     });
     // The label sits in the hanging space; a longer one pushes the text away.
     let label_offset =
@@ -308,11 +336,6 @@ fn render_paragraph_contents(
         let position = origin + egui::vec2(geometry.left + label_offset, 0.0);
         ui.painter().galley(position, label, egui::Color32::BLACK);
     }
-    if paragraph.fragments.is_empty() {
-        ui.allocate_space(egui::vec2(options.content_width, mark_height));
-        return;
-    }
-
     let original = paragraph.text();
     let matches = search::ranges(&original, options.query, search::MAX_HITS);
     let active = options
@@ -320,7 +343,7 @@ fn render_paragraph_contents(
         .as_ref()
         .filter(|hit| hit.target == SearchTarget::DocxParagraph(paragraph_index))
         .map(|hit| hit.bytes.clone());
-    let id = docx_editor_id(options.editor_generation, paragraph.fragments[0].id);
+    let id = docx_editor_id(options.editor_generation, paragraph.key);
     let focus_now = *options.focus_pending && ui.is_enabled() && ui.input(|input| input.focused);
     if focus_now {
         // Focus before processing Text events, not after drawing.
@@ -335,9 +358,26 @@ fn render_paragraph_contents(
         .map(|stop| twips_to_pixels(*stop as f32, options.zoom))
         .chain([twips_to_pixels(720.0, options.zoom)])
         .collect();
+    let selected = options
+        .selection
+        .map(|selection| selection.within(paragraph_index, original.chars().count()))
+        .filter(|range| !range.is_empty())
+        .map(|range| {
+            let byte = |index: usize| {
+                original
+                    .char_indices()
+                    .nth(index)
+                    .map_or(original.len(), |(byte, _)| byte)
+            };
+            byte(range.start)..byte(range.end)
+        });
+    let before = egui::text_edit::TextEditState::load(ui.ctx(), id)
+        .and_then(|state| state.cursor.char_range());
+    let had_focus = ui.memory(|memory| memory.has_focus(id));
     let render: &ParagraphRenderOptions<'_> = options;
     let source: &Paragraph = paragraph;
-    let mut layouter = |ui: &egui::Ui, text: &str, _wrap_width: f32| {
+    let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap_width: f32| {
+        let text = text.as_str();
         // While typing, egui lays out the new text before the model has it.
         let edited = (text != original).then(|| {
             let mut edited = source.clone();
@@ -370,70 +410,69 @@ fn render_paragraph_contents(
         if edited.is_some() && shown.is_none() {
             // Pasted control characters are dropped by the model; keep this
             // single frame consistent with the editor's own buffer.
-            append(text, format_of(&source.fragments[0]));
+            let format = source.fragments.first().map(format_of);
+            append(text, format.unwrap_or_else(|| mark_format.clone()));
+        } else if text.is_empty() && source.fragments.is_empty() {
+            append(text, mark_format.clone());
         } else {
             for fragment in &shown.unwrap_or(source).fragments {
                 let format = format_of(fragment);
                 let range = offset..offset + fragment.text.len();
                 offset = range.end;
-                if edited.is_some() || matches.is_empty() {
+                if edited.is_some() || (matches.is_empty() && selected.is_none()) {
                     append(&fragment.text, format);
                     continue;
                 }
-                for (part, background) in highlighted_parts(&range, &matches, active.as_ref()) {
+                for (part, background) in
+                    highlighted_parts(&range, &matches, active.as_ref(), selected.as_ref())
+                {
                     let mut format = format.clone();
                     format.background = background;
                     append(&text[part], format);
                 }
             }
         }
-        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let pixels_per_point = ui.ctx().pixels_per_point();
         align_rows(
-            galley,
+            raise_underlines(galley, pixels_per_point),
             &geometry,
             source.alignment,
             first_line,
             &tabs,
-            ui.ctx().pixels_per_point(),
+            pixels_per_point,
         )
     };
 
     let mut text = original.clone();
-    let fill = if *render.select_all_docx {
-        egui::Color32::from_rgb(255, 226, 170)
-    } else {
-        egui::Color32::TRANSPARENT
-    };
     let output = ui
         .horizontal_top(|ui| {
             ui.add_space(geometry.left);
-            egui::Frame::none()
-                .fill(fill)
-                .show(ui, |ui| {
-                    ui.visuals_mut().selection.bg_fill = crate::ui_theme::selection();
-                    egui::TextEdit::multiline(&mut text)
-                        .id(id)
-                        .cursor_at_end(false)
-                        .desired_rows(1)
-                        .desired_width(geometry.width)
-                        .margin(egui::Margin::ZERO)
-                        .font(egui::FontId::proportional(1.0))
-                        .text_color(egui::Color32::BLACK)
-                        .layouter(&mut layouter)
-                        .frame(false)
-                        .show(ui)
-                })
-                .inner
+            ui.scope(|ui| {
+                // The document paints one selection for all paragraphs; it
+                // stays visible while a toolbar control has the focus.
+                ui.visuals_mut().selection.bg_fill = egui::Color32::TRANSPARENT;
+                egui::TextEdit::multiline(&mut text)
+                    .id(id)
+                    .cursor_at_end(false)
+                    .desired_rows(1)
+                    .desired_width(geometry.width)
+                    .margin(egui::Margin::ZERO)
+                    .font(egui::FontId::proportional(1.0))
+                    .text_color(egui::Color32::BLACK)
+                    .layouter(&mut layouter)
+                    .frame(false)
+                    .show(ui)
+            })
+            .inner
         })
         .inner;
     let response = &output.response;
     if response.double_clicked() {
         if let Some(pointer) = response.interact_pointer_pos() {
             let cursor = output.galley.cursor_from_pos(pointer - output.galley_pos);
-            let (start, end) = liteoffice::text_document::TextDocument::unicode_word_range(
-                &text,
-                cursor.ccursor.index,
-            );
+            let (start, end) =
+                liteoffice::text_document::TextDocument::unicode_word_range(&text, cursor.index);
             let mut state = output.state.clone();
             state.cursor.set_char_range(Some(CCursorRange::two(
                 CCursor::new(start),
@@ -443,36 +482,79 @@ fn render_paragraph_contents(
         }
     }
     if text != original {
-        // Deleting back to a line end must not bring the list prefix back.
-        if text.len() > original.len() && text.ends_with('\n') {
-            if let Some(prefix) = next_list_prefix(&text) {
-                text.push_str(&prefix);
-                if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
-                    let end = CCursor::new(text.chars().count());
-                    state.cursor.set_char_range(Some(CCursorRange::one(end)));
-                    state.store(ui.ctx(), id);
-                    ui.memory_mut(|memory| memory.request_focus(id));
-                }
-            }
-        }
         paragraph.set_text(&text);
     }
-    if response.clicked() {
-        *options.select_all_docx = false;
-    }
-    if response.clicked() || response.has_focus() {
-        // The caret decides which run the font controls act on.
-        if let Some(range) = output.cursor_range {
-            let caret = range.primary.ccursor.index;
-            *options.selected_fragment_id = fragment_at(paragraph, caret);
+    options.hits.push(ParagraphHit {
+        paragraph: paragraph_index,
+        rect: response.rect,
+        galley: output.galley.clone(),
+        galley_pos: output.galley_pos,
+    });
+    if let Some(range) = output.cursor_range.filter(|_| response.has_focus()) {
+        let at = |offset| DocPosition {
+            paragraph: paragraph_index,
+            offset,
+        };
+        let now = range;
+        let pressed = response.is_pointer_button_down_on()
+            && ui.input(|input| input.pointer.primary_pressed());
+        // Only the user's own caret movement replaces the selection: otherwise
+        // a frame after Ctrl+A would shrink it to the focused paragraph.
+        if before != Some(now) || pressed || options.selection.is_none() {
+            let extended = options
+                .selection
+                .filter(|_| pressed && ui.input(|input| input.modifiers.shift))
+                .filter(|selection| selection.anchor.paragraph != paragraph_index);
+            *options.selection = Some(match extended {
+                Some(selection) => DocxSelection {
+                    anchor: selection.anchor,
+                    head: at(now.primary.index),
+                    spans: true,
+                },
+                None => DocxSelection {
+                    anchor: at(now.secondary.index),
+                    head: at(now.primary.index),
+                    spans: false,
+                },
+            });
+            ui.ctx().request_repaint();
+        }
+        if let Some(before) = before.filter(|_| had_focus && text == original) {
+            let caret = output.galley.layout_from_cursor(before.primary);
+            let last_row = output.galley.rows.len().saturating_sub(1);
+            let length = original.chars().count();
+            let step = ui.input(|input| {
+                let pressed = |key| input.key_pressed(key);
+                let plain = !input.modifiers.command && !input.modifiers.alt;
+                if !plain {
+                    None
+                } else if pressed(egui::Key::ArrowDown) && caret.row == last_row {
+                    Some(Step::Down)
+                } else if pressed(egui::Key::ArrowUp) && caret.row == 0 {
+                    Some(Step::Up)
+                } else if pressed(egui::Key::ArrowRight) && before.primary.index >= length {
+                    Some(Step::Right)
+                } else if pressed(egui::Key::ArrowLeft) && before.primary.index == 0 {
+                    Some(Step::Left)
+                } else {
+                    None
+                }
+            });
+            if let Some(step) = step {
+                let x = output.galley.pos_from_cursor(before.primary).center().x;
+                *options.leave = Some(Leave {
+                    paragraph: paragraph_index,
+                    step,
+                    x: output.galley_pos.x + x,
+                    extend: ui.input(|input| input.modifiers.shift),
+                });
+            }
         }
     }
     if let Some(hit) = active.filter(|_| options.scroll_to_match) {
         let start = original.get(..hit.start).unwrap_or_default();
-        let cursor = output
-            .galley
-            .from_ccursor(CCursor::new(start.chars().count()));
-        let rect = output.galley.pos_from_cursor(&cursor);
+        let cursor = CCursor::new(start.chars().count());
+        let rect = output.galley.pos_from_cursor(cursor);
         ui.scroll_to_rect(
             rect.translate(output.galley_pos.to_vec2()),
             Some(egui::Align::Center),
@@ -485,54 +567,46 @@ fn render_paragraph_contents(
         let cursor = output
             .cursor_range
             .map_or_else(Default::default, |range| range.primary);
-        let caret = output.galley.pos_from_cursor(&cursor);
+        let caret = output.galley.pos_from_cursor(cursor);
         ui.scroll_to_rect(caret.translate(output.galley_pos.to_vec2()), None);
     }
 }
 
-/// The run that receives text typed at this character position.
-fn fragment_at(paragraph: &Paragraph, caret: usize) -> Option<usize> {
-    let mut end = 0;
-    paragraph
-        .fragments
-        .iter()
-        .find(|fragment| {
-            end += fragment.text.chars().count();
-            caret <= end
-        })
-        .or(paragraph.fragments.last())
-        .map(|fragment| fragment.id)
-}
-
-/// Split one fragment at the edges of search hits.
+/// Split one fragment at the edges of search hits and of the selection.
 fn highlighted_parts(
     fragment: &Range<usize>,
     matches: &[Range<usize>],
     active: Option<&Range<usize>>,
+    selected: Option<&Range<usize>>,
 ) -> Vec<(Range<usize>, egui::Color32)> {
-    let mut parts = Vec::new();
-    let mut position = fragment.start;
-    for hit in matches {
-        let start = hit.start.clamp(position, fragment.end);
-        let end = hit.end.clamp(start, fragment.end);
-        if start == end {
-            continue;
-        }
-        if start > position {
-            parts.push((position..start, egui::Color32::TRANSPARENT));
-        }
-        let color = if active == Some(hit) {
-            egui::Color32::from_rgb(255, 214, 120)
-        } else {
-            egui::Color32::from_rgb(255, 244, 185)
-        };
-        parts.push((start..end, color));
-        position = end;
+    let mut edges: Vec<usize> = matches
+        .iter()
+        .chain(selected)
+        .flat_map(|range| [range.start, range.end])
+        .filter(|edge| fragment.start < *edge && *edge < fragment.end)
+        .chain([fragment.start, fragment.end])
+        .collect();
+    edges.sort_unstable();
+    edges.dedup();
+    if edges.len() < 2 {
+        return vec![(fragment.clone(), egui::Color32::TRANSPARENT)];
     }
-    if position < fragment.end || parts.is_empty() {
-        parts.push((position..fragment.end, egui::Color32::TRANSPARENT));
-    }
-    parts
+    edges
+        .windows(2)
+        .map(|edge| {
+            let inside = |range: &Range<usize>| range.start <= edge[0] && edge[1] <= range.end;
+            let color = if selected.is_some_and(inside) {
+                crate::ui_theme::selection()
+            } else if active.is_some_and(inside) {
+                egui::Color32::from_rgb(255, 214, 120)
+            } else if matches.iter().any(inside) {
+                egui::Color32::from_rgb(255, 244, 185)
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+            (edge[0]..edge[1], color)
+        })
+        .collect()
 }
 
 pub(crate) fn render_table_row(
@@ -551,14 +625,14 @@ pub(crate) fn render_table_row(
     );
     let row_height = estimated_table_row_height(row, model, &column_widths, options.zoom);
     let page_content_width = options.content_width;
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         for (cell_index, cell_width) in column_widths.iter().enumerate() {
             let cell = row.cells.get(cell_index).map(Vec::as_slice).unwrap_or(&[]);
             ui.allocate_ui_with_layout(
                 egui::vec2(*cell_width, row_height),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(egui::Color32::from_gray(250))
                         .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(190)))
                         .inner_margin(4.0 * options.zoom)
@@ -587,28 +661,6 @@ pub(crate) fn render_table_row(
     });
     options.content_width = page_content_width;
 }
-fn next_list_prefix(text: &str) -> Option<String> {
-    let body = text.strip_suffix('\n')?;
-    let line = body.rsplit('\n').next().unwrap_or(body);
-    let trimmed = line.trim_start();
-    if trimmed == "• " || trimmed == "- " {
-        return None;
-    }
-    if trimmed.starts_with("• ") || trimmed.starts_with("- ") {
-        return Some("• ".to_owned());
-    }
-    let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits > 0 && trimmed[digits..].starts_with(". ") {
-        let current = trimmed[..digits].parse::<u32>().ok()?;
-        let rest = &trimmed[digits + 2..];
-        if rest.is_empty() {
-            return None;
-        }
-        return Some(format!("{}. ", current.saturating_add(1)));
-    }
-    None
-}
-
 #[cfg(test)]
 mod word_tests {
     use liteoffice::text_document::TextDocument;

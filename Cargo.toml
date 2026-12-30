@@ -1,6 +1,6 @@
 [package]
 name = "notoffice"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2021"
 description = "NotOffice: a fast, free, local DOCX/XLSX/PDF/TXT editor. No subscriptions."
 license = "MIT"
@@ -9,23 +9,40 @@ license = "MIT"
 name = "liteoffice"
 
 [dependencies]
-eframe = "0.28"
-rfd = "0.14"
+eframe = { version = "0.33", default-features = false, features = ["glow"] }
+rfd = "0.18"
 quick-xml = "0.41"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 calamine = "0.39"
-cfb = "0.15"
+cfb = "0.16"
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+
+# Screen readers. On Linux their support still needs D-Bus packages that are no
+# longer maintained, so it is left out there.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+eframe = { version = "0.33", default-features = false, features = ["accesskit"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Data_Pdf", "Foundation", "Storage_Streams", "Win32_System_WinRT"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Threading"] }
 
+# Windows uses its own fonts; elsewhere the bundled ones are the only sure choice.
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "wayland", "x11"] }
+
 [dev-dependencies]
+# Headless tests lay out text without the system fonts.
+eframe = { version = "0.33", default-features = false, features = ["default_fonts"] }
 tempfile = "3.13"
+
+[patch.crates-io]
+ab_glyph = { path = "vendor/ab_glyph" }
+accesskit_unix = { path = "vendor/accesskit_unix" }
+webbrowser = { path = "vendor/webbrowser" }
+
 [profile.release]
 opt-level = "z"
 lto = "fat"

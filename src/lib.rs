@@ -9,6 +9,7 @@ pub mod csv_import;
 pub mod doc;
 mod doc_export;
 pub mod docx;
+mod docx_edit;
 mod docx_style;
 pub mod file_ops;
 pub mod html_export;

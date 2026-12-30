@@ -1,0 +1,15 @@
+# Empty stand-in for `accesskit_unix`. NotOffice is built without screen reader
+# support on Linux, so the crate is never compiled, but Cargo.lock would still
+# list it with the unmaintained D-Bus packages it depends on. Remove this
+# together with the target-specific `accesskit` feature in the main Cargo.toml
+# once accesskit moves to zbus 6.
+[package]
+name = "accesskit_unix"
+version = "0.17.2"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+async-io = []
+tokio = []

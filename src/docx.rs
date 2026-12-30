@@ -1,4 +1,5 @@
-use crate::docx_style::{flag, ListCounters, ParaProps, RunProps, StyleSheet};
+pub use crate::docx_style::Lists;
+use crate::docx_style::{flag, ParaProps, RunProps, StyleSheet};
 use crate::xml_text::text_part;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer, XmlVersion};
@@ -44,6 +45,10 @@ pub struct TextFragment {
     /// Appearance inherited from styles; for display only, never saved.
     #[serde(default)]
     pub style: RunStyle,
+    /// For [`INSERTED`] text that continues the look of an existing one: the id
+    /// of that text node.
+    #[serde(default)]
+    pub look: Option<usize>,
 }
 
 /// Formatting a run inherits from document, paragraph and character styles.
@@ -59,20 +64,6 @@ pub struct RunStyle {
 impl TextFragment {
     pub fn size_half_points(&self) -> Option<u16> {
         self.font_size_half_points.or(self.style.size)
-    }
-
-    /// Turning an attribute off also cancels the inherited one, as Save does.
-    fn set_format(&mut self, format: RunFormat) -> bool {
-        if self.format == format {
-            return false;
-        }
-        let (old, inherited) = (self.format, &mut self.style.format);
-        inherited.bold &= !(old.bold && !format.bold);
-        inherited.italic &= !(old.italic && !format.italic);
-        inherited.underline &= !(old.underline && !format.underline);
-        inherited.strike &= !(old.strike && !format.strike);
-        self.format = format;
-        true
     }
 
     /// Explicit formatting combined with the inherited one.
@@ -111,6 +102,10 @@ pub struct ParagraphLayout {
     pub page_break_before: bool,
     /// Automatic list number or bullet, which Word does not store as text.
     pub label: Option<String>,
+    /// List id and level behind the label.
+    pub list: Option<(i32, usize)>,
+    /// No gap to neighbours of the same style.
+    pub contextual: bool,
     pub tabs: Vec<i32>,
     /// Style of the paragraph mark; gives empty paragraphs their height.
     pub mark: RunStyle,
@@ -134,6 +129,46 @@ pub struct Paragraph {
     pub alignment: ParagraphAlignment,
     #[serde(default)]
     pub layout: ParagraphLayout,
+    /// Identifies the paragraph on screen; survives splitting and joining.
+    #[serde(default)]
+    pub key: usize,
+    #[serde(default)]
+    pub origin: ParagraphOrigin,
+}
+
+/// Id of typed text that no text node of the source stands for. It copies the
+/// look of another text node, or of the mark of the paragraph in `run_id`.
+pub const INSERTED: usize = usize::MAX;
+
+/// How a paragraph relates to the source XML.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct ParagraphOrigin {
+    /// Source paragraphs that begin in this one, several after joining.
+    pub heads: Vec<usize>,
+    /// The paragraph begins in the middle of a source one, after a split.
+    pub cut: bool,
+    /// Source paragraph whose `w:pPr` applies.
+    pub props: usize,
+    /// Equal for sibling paragraphs with no table or other block between them.
+    pub group: usize,
+    /// Stands in a text box inside another paragraph.
+    pub in_box: bool,
+    /// Holds the `w:sectPr` that ends a section.
+    pub section_end: bool,
+    /// Contains an element that cannot be divided, such as phonetic guides.
+    pub solid: bool,
+    /// Explicit formatting of the paragraph mark, used for text typed into an
+    /// empty paragraph.
+    pub size: Option<u16>,
+    pub format: RunFormat,
+}
+
+/// Place of a drawing or page break in the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Anchor {
+    pub paragraph: usize,
+    /// The last text node before it in the same paragraph.
+    pub after: Option<usize>,
 }
 
 impl Paragraph {
@@ -154,7 +189,19 @@ impl Paragraph {
             .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
             .filter(|c| !matches!(c, '\u{fffe}' | '\u{ffff}'))
             .collect::<String>();
-        if old == new || self.fragments.is_empty() {
+        if old == new {
+            return;
+        }
+        if self.fragments.is_empty() {
+            self.fragments.push(TextFragment {
+                id: INSERTED,
+                text: new,
+                run_id: self.origin.props,
+                font_size_half_points: self.origin.size,
+                format: self.origin.format,
+                style: self.layout.mark,
+                look: None,
+            });
             return;
         }
         let prefix = old
@@ -188,6 +235,91 @@ impl Paragraph {
             start = end;
         }
     }
+}
+
+/// A caret position: paragraph index and character offset in its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct DocPosition {
+    pub paragraph: usize,
+    pub offset: usize,
+}
+
+/// Properties to change on a selection; `None` leaves the property alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FormatChange {
+    pub size: Option<u16>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    pub strike: Option<bool>,
+}
+
+impl Paragraph {
+    /// Character count of the paragraph text.
+    pub fn len_chars(&self) -> usize {
+        self.fragments.iter().map(|f| f.text.chars().count()).sum()
+    }
+
+    /// Make `offset` a boundary between two fragments and return the index of
+    /// the fragment after it. Both halves keep the id of their source node.
+    pub(crate) fn split_at(&mut self, offset: usize) -> usize {
+        let mut start = 0;
+        for index in 0..self.fragments.len() {
+            let length = self.fragments[index].text.chars().count();
+            if offset <= start {
+                return index;
+            }
+            if offset < start + length {
+                let fragment = &mut self.fragments[index];
+                let at = byte_offset(&fragment.text, offset - start);
+                let mut tail = fragment.clone();
+                tail.text = fragment.text.split_off(at);
+                self.fragments.insert(index + 1, tail);
+                return index + 1;
+            }
+            start += length;
+        }
+        self.fragments.len()
+    }
+
+    /// Join neighbours that came from one node and look the same again.
+    pub(crate) fn merge_fragments(&mut self) {
+        let mut merged: Vec<TextFragment> = Vec::with_capacity(self.fragments.len());
+        for fragment in self.fragments.drain(..) {
+            match merged.last_mut() {
+                Some(last)
+                    if last.id == fragment.id
+                        && (last.id != INSERTED
+                            || (last.look, last.run_id) == (fragment.look, fragment.run_id))
+                        && last.text.is_empty() =>
+                {
+                    *last = fragment
+                }
+                Some(last)
+                    if last.id == fragment.id
+                        && (last.id != INSERTED
+                            || (last.look, last.run_id) == (fragment.look, fragment.run_id))
+                        && (fragment.text.is_empty()
+                            || (last.font_size_half_points, last.format, last.style)
+                                == (
+                                    fragment.font_size_half_points,
+                                    fragment.format,
+                                    fragment.style,
+                                )) =>
+                {
+                    last.text.push_str(&fragment.text)
+                }
+                _ => merged.push(fragment),
+            }
+        }
+        self.fragments = merged;
+    }
+}
+
+fn byte_offset(text: &str, characters: usize) -> usize {
+    text.char_indices()
+        .nth(characters)
+        .map_or(text.len(), |(index, _)| index)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -225,6 +357,19 @@ pub struct DocumentModel {
     pub fonts: Vec<String>,
     #[serde(default)]
     pub page: Option<DocumentPage>,
+    /// Source positions of page breaks and drawings.
+    #[serde(default)]
+    pub page_breaks: Vec<Anchor>,
+    #[serde(default)]
+    pub drawings: Vec<Anchor>,
+    /// Source paragraph of every text node, by id.
+    #[serde(default)]
+    pub text_owners: std::sync::Arc<Vec<usize>>,
+    #[serde(default)]
+    pub lists: std::sync::Arc<Lists>,
+    /// Last key given to a new paragraph.
+    #[serde(default)]
+    pub next_key: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -235,103 +380,228 @@ pub struct DocxImage {
     pub paragraph_index: usize,
     /// OOXML drawing size in English Metric Units, when available.
     pub extent_emu: Option<(u64, u64)>,
+    /// Where the drawing is in the source, to follow paragraph edits.
+    #[serde(default)]
+    pub anchor: Option<Anchor>,
 }
 
 impl DocumentModel {
-    /// Equality of everything that Save writes. Inherited formatting is resolved
-    /// again on reopen and may legitimately differ after a format edit.
+    /// Equality of everything that Save writes, however the text is divided
+    /// into runs.
     pub fn same_content(&self, other: &Self) -> bool {
-        self.blocks == other.blocks
-            && self.paragraphs.len() == other.paragraphs.len()
-            && self.paragraphs.iter().zip(&other.paragraphs).all(|(a, b)| {
-                a.page_break_after == b.page_break_after
-                    && a.alignment == b.alignment
-                    && a.fragments.len() == b.fragments.len()
-                    && a.fragments.iter().zip(&b.fragments).all(|(a, b)| {
-                        a.id == b.id
-                            && a.run_id == b.run_id
-                            && a.text == b.text
-                            && a.font_size_half_points == b.font_size_half_points
-                            && a.format == b.format
-                    })
+        fn runs(paragraph: &Paragraph) -> Vec<(String, Option<u16>, RunFormat)> {
+            let mut runs: Vec<(String, Option<u16>, RunFormat)> = Vec::new();
+            for fragment in &paragraph.fragments {
+                let (size, format) = (fragment.font_size_half_points, fragment.format);
+                match runs.last_mut() {
+                    _ if fragment.text.is_empty() => {}
+                    Some(last) if (last.1, last.2) == (size, format) => {
+                        last.0.push_str(&fragment.text)
+                    }
+                    _ => runs.push((fragment.text.clone(), size, format)),
+                }
+            }
+            runs
+        }
+        // Hidden copies and the numbering of paragraphs may differ; what the
+        // reader sees may not. Text boxes float, so where they are listed
+        // among the other paragraphs says nothing.
+        type Look = (ParagraphAlignment, Vec<(String, Option<u16>, RunFormat)>);
+        fn outline(model: &DocumentModel) -> (Vec<Option<Look>>, Vec<Look>) {
+            let (mut flow, mut boxes) = (Vec::new(), Vec::new());
+            let mut add = |flow: &mut Vec<Option<Look>>, index: usize| {
+                let paragraph = &model.paragraphs[index];
+                let look = (paragraph.alignment, runs(paragraph));
+                if paragraph.origin.in_box {
+                    boxes.push(look);
+                } else {
+                    flow.push(Some(look));
+                }
+            };
+            for block in &model.blocks {
+                match block {
+                    DocumentBlock::Paragraph(index) => add(&mut flow, *index),
+                    DocumentBlock::Table { rows, .. } => {
+                        for row in rows {
+                            for cell in &row.cells {
+                                flow.push(None);
+                                cell.iter().for_each(|index| add(&mut flow, *index));
+                            }
+                            flow.push(None);
+                        }
+                        flow.push(None);
+                    }
+                }
+            }
+            (flow, boxes)
+        }
+        let breaks = |model: &Self| {
+            let paragraphs = model.paragraphs.iter();
+            paragraphs
+                .filter(|paragraph| paragraph.page_break_after)
+                .count()
+        };
+        breaks(self) == breaks(other) && outline(self) == outline(other)
+    }
+
+    pub fn end(&self) -> DocPosition {
+        let paragraph = self.paragraphs.len().saturating_sub(1);
+        DocPosition {
+            paragraph,
+            offset: self.paragraphs.last().map_or(0, Paragraph::len_chars),
+        }
+    }
+
+    /// The selected part of every paragraph the range touches.
+    fn ranges(
+        &self,
+        start: DocPosition,
+        end: DocPosition,
+    ) -> impl Iterator<Item = (usize, std::ops::Range<usize>)> + '_ {
+        let last = end.paragraph.min(self.paragraphs.len().saturating_sub(1));
+        (start.paragraph..self.paragraphs.len().min(last + 1)).map(move |index| {
+            let length = self.paragraphs[index].len_chars();
+            let from = if index == start.paragraph {
+                start.offset.min(length)
+            } else {
+                0
+            };
+            let to = if index == end.paragraph {
+                end.offset.min(length)
+            } else {
+                length
+            };
+            (index, from..to.max(from))
+        })
+    }
+
+    /// Change formatting of exactly the selected characters.
+    pub fn format_range(
+        &mut self,
+        start: DocPosition,
+        end: DocPosition,
+        change: FormatChange,
+    ) -> bool {
+        if change.size.is_some_and(|size| !(12..=144).contains(&size)) {
+            return false;
+        }
+        let ranges: Vec<_> = self.ranges(start, end).collect();
+        let mut changed = false;
+        for (index, range) in ranges {
+            if range.is_empty() {
+                continue;
+            }
+            let paragraph = &mut self.paragraphs[index];
+            let first = paragraph.split_at(range.start);
+            let last = paragraph.split_at(range.end);
+            for fragment in &mut paragraph.fragments[first..last] {
+                if change.size.is_some() && fragment.font_size_half_points != change.size {
+                    fragment.font_size_half_points = change.size;
+                    changed = true;
+                }
+                // An inherited attribute can be switched off as well: writing
+                // it explicitly first makes Save emit the "off" value.
+                let visible = fragment.visible_format();
+                let mut format = fragment.format;
+                for (wanted, own, shown) in [
+                    (change.bold, &mut format.bold, visible.bold),
+                    (change.italic, &mut format.italic, visible.italic),
+                    (change.underline, &mut format.underline, visible.underline),
+                    (change.strike, &mut format.strike, visible.strike),
+                ] {
+                    if let Some(wanted) = wanted.filter(|wanted| *wanted != shown) {
+                        *own = wanted;
+                        changed = true;
+                    }
+                }
+                for (wanted, inherited) in [
+                    (change.bold, &mut fragment.style.format.bold),
+                    (change.italic, &mut fragment.style.format.italic),
+                    (change.underline, &mut fragment.style.format.underline),
+                    (change.strike, &mut fragment.style.format.strike),
+                ] {
+                    *inherited &= wanted != Some(false);
+                }
+                fragment.format = format;
+            }
+            paragraph.merge_fragments();
+        }
+        changed
+    }
+
+    /// Size shared by the whole selection and the attributes every selected
+    /// character has.
+    pub fn range_format(&self, start: DocPosition, end: DocPosition) -> (Option<u16>, RunFormat) {
+        let mut state: Option<(Option<u16>, RunFormat)> = None;
+        for (index, range) in self.ranges(start, end) {
+            let mut at = 0;
+            for fragment in &self.paragraphs[index].fragments {
+                let from = at;
+                at += fragment.text.chars().count();
+                if at <= range.start || from >= range.end {
+                    continue;
+                }
+                let (size, format) = (fragment.size_half_points(), fragment.visible_format());
+                state = Some(match state {
+                    None => (size, format),
+                    Some((common, shared)) => (
+                        common.filter(|common| Some(*common) == size),
+                        RunFormat {
+                            bold: shared.bold && format.bold,
+                            italic: shared.italic && format.italic,
+                            underline: shared.underline && format.underline,
+                            strike: shared.strike && format.strike,
+                        },
+                    ),
+                });
+            }
+        }
+        state.unwrap_or_default()
+    }
+
+    pub fn range_text(&self, start: DocPosition, end: DocPosition) -> String {
+        self.ranges(start, end)
+            .map(|(index, range)| {
+                let text = self.paragraphs[index].text();
+                text[byte_offset(&text, range.start)..byte_offset(&text, range.end)].to_owned()
             })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
-    pub fn set_run_font_size(&mut self, fragment_id: usize, half_points: u16) -> bool {
-        if !(12..=144).contains(&half_points) {
-            return false;
-        }
-        let Some(run_id) = self
-            .paragraphs
-            .iter()
-            .flat_map(|p| &p.fragments)
-            .find(|f| f.id == fragment_id)
-            .map(|f| f.run_id)
-        else {
-            return false;
+    /// Replace the selection within or across paragraphs and return the caret
+    /// after the inserted text. A line feed in it is a line break. Paragraphs
+    /// left without a border are joined; tables and images stay.
+    pub fn replace_range(
+        &mut self,
+        start: DocPosition,
+        end: DocPosition,
+        text: &str,
+    ) -> DocPosition {
+        let ranges: Vec<_> = self.ranges(start, end).collect();
+        let Some((first, first_range)) = ranges.first().cloned() else {
+            return start;
         };
-        for fragment in self.paragraphs.iter_mut().flat_map(|p| &mut p.fragments) {
-            if fragment.run_id == run_id {
-                fragment.font_size_half_points = Some(half_points);
-            }
+        for (index, range) in ranges {
+            let paragraph = &mut self.paragraphs[index];
+            let mut value = paragraph.text();
+            let bytes = byte_offset(&value, range.start)..byte_offset(&value, range.end);
+            value.replace_range(bytes, if index == first { text } else { "" });
+            paragraph.set_text(&value);
         }
-        true
-    }
-
-    /// Apply one size to every run, including runs in table cells.
-    /// Returns false if there are no fragments or the value is unchanged.
-    pub fn set_all_run_font_sizes(&mut self, half_points: u16) -> bool {
-        if !(12..=144).contains(&half_points) {
-            return false;
-        }
-        let mut changed = false;
-        for fragment in self
-            .paragraphs
-            .iter_mut()
-            .flat_map(|p| p.fragments.iter_mut())
-        {
-            if fragment.font_size_half_points != Some(half_points) {
-                fragment.font_size_half_points = Some(half_points);
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    /// Common explicit size of all fragments, or None when mixed/unspecified.
-    pub fn common_font_size(&self) -> Option<u16> {
-        let mut fragments = self.paragraphs.iter().flat_map(|p| p.fragments.iter());
-        let first = fragments.next()?.font_size_half_points?;
-        fragments
-            .all(|f| f.font_size_half_points == Some(first))
-            .then_some(first)
-    }
-
-    pub fn set_run_format(&mut self, fragment_id: usize, format: RunFormat) -> bool {
-        let Some(run_id) = self.fragment(fragment_id).map(|fragment| fragment.run_id) else {
-            return false;
+        let paragraph = &self.paragraphs[first];
+        let kept = text
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .count();
+        let caret = DocPosition {
+            paragraph: first,
+            offset: (first_range.start + kept).min(paragraph.len_chars()),
         };
-        let mut changed = false;
-        for fragment in self.paragraphs.iter_mut().flat_map(|p| &mut p.fragments) {
-            if fragment.run_id == run_id {
-                changed |= fragment.set_format(format);
-            }
+        if end.paragraph > start.paragraph {
+            self.join_range(start.paragraph, end.paragraph);
         }
-        changed
-    }
-
-    pub fn set_all_run_format(&mut self, format: RunFormat) -> bool {
-        let mut changed = false;
-        for fragment in self.paragraphs.iter_mut().flat_map(|p| &mut p.fragments) {
-            changed |= fragment.set_format(format);
-        }
-        changed
-    }
-
-    pub fn common_run_format(&self) -> Option<RunFormat> {
-        let mut fragments = self.paragraphs.iter().flat_map(|p| p.fragments.iter());
-        let first = fragments.next()?.format;
-        fragments.all(|f| f.format == first).then_some(first)
+        caret
     }
 
     pub fn fragment(&self, id: usize) -> Option<&TextFragment> {
@@ -346,19 +616,6 @@ impl DocumentModel {
             .iter_mut()
             .flat_map(|paragraph| paragraph.fragments.iter_mut())
             .find(|fragment| fragment.id == id)
-    }
-
-    fn texts_in_xml_order(&self) -> Vec<&str> {
-        let mut fragments: Vec<&TextFragment> = self
-            .paragraphs
-            .iter()
-            .flat_map(|paragraph| paragraph.fragments.iter())
-            .collect();
-        fragments.sort_by_key(|fragment| fragment.id);
-        fragments
-            .into_iter()
-            .map(|fragment| fragment.text.as_str())
-            .collect()
     }
 }
 
@@ -464,7 +721,7 @@ impl DocxPackage {
             })?
             .read_to_end(&mut document_xml)?;
         let model = parse_styled_document(&document_xml, &style_sheet(&mut archive))?;
-        let images = embedded_images(&mut archive, &document_xml)?;
+        let images = embedded_images(&mut archive, &document_xml, &model)?;
         Ok(Self {
             source,
             imported_legacy: false,
@@ -547,6 +804,21 @@ impl DocxPackage {
         })
     }
 
+    /// The document as it was opened, including the inherited formatting.
+    fn source_model(&self) -> Result<DocumentModel, DocxError> {
+        let mut archive = ZipArchive::new(Cursor::new(self.original_package.as_slice()))?;
+        parse_styled_document(&self.original_document_xml, &style_sheet(&mut archive))
+    }
+
+    /// Let images follow the paragraphs they stand in after an edit.
+    pub fn sync_images(&mut self) {
+        for image in &mut self.images {
+            if let Some(index) = image.anchor.and_then(|anchor| self.model.locate(anchor)) {
+                image.paragraph_index = index;
+            }
+        }
+    }
+
     pub fn source_path(&self) -> &Path {
         &self.source
     }
@@ -581,7 +853,7 @@ impl DocxPackage {
         let mut xml = Vec::new();
         archive.by_name(DOCUMENT_XML)?.read_to_end(&mut xml)?;
         let model = parse_styled_document(&xml, &style_sheet(&mut archive))?;
-        let images = embedded_images(&mut archive, &xml)?;
+        let images = embedded_images(&mut archive, &xml, &model)?;
         Ok(Self {
             source: source.to_path_buf(),
             imported_legacy: true,
@@ -621,11 +893,23 @@ impl DocxPackage {
     pub fn save(&mut self, destination: impl AsRef<Path>) -> Result<(), DocxError> {
         self.save_as(destination.as_ref())?;
         let saved = Self::open(destination)?;
-        if !saved.model.same_content(&self.model) {
+        if !self.adopt_saved(saved) {
             return Err(DocxError::SourceChanged);
         }
-        *self = saved;
         Ok(())
+    }
+
+    /// Continue editing after a save. The original XML and the model stay, so
+    /// undo history made before the save still fits the document; only the
+    /// file identity changes. Returns false if the file holds something else.
+    pub fn adopt_saved(&mut self, saved: Self) -> bool {
+        if !saved.model.same_content(&self.model) {
+            return false;
+        }
+        self.source = saved.source;
+        self.source_fingerprint = saved.source_fingerprint;
+        self.imported_legacy = false;
+        true
     }
 
     /// Rebuild the package beside the destination, validate its edited XML,
@@ -650,7 +934,11 @@ impl DocxPackage {
         if replaces_source && source_fingerprint(&self.source)? != self.source_fingerprint {
             return Err(DocxError::SourceChanged);
         }
-        let replacement_xml = rewrite_document_xml(&self.original_document_xml, &self.model)?;
+        let replacement_xml = rewrite_document_xml(
+            &self.original_document_xml,
+            &self.model,
+            &self.source_model()?,
+        )?;
         // Parsing the new XML before creating a ZIP avoids replacing a valid file
         // with a package that this model itself cannot reopen.
         parse_document_xml(&replacement_xml)?;
@@ -773,6 +1061,7 @@ fn image_part_name(target: &str) -> Option<String> {
 fn embedded_images<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     document_xml: &[u8],
+    model: &DocumentModel,
 ) -> Result<Vec<DocxImage>, DocxError> {
     // Missing/malformed relationships must not prevent the safe text-only
     // roundtrip of packages that older NotOffice versions could already open.
@@ -811,6 +1100,8 @@ fn embedded_images<R: Read + Seek>(
     let mut paragraph_index = 0;
     let mut next_paragraph = 0;
     let mut in_drawing = false;
+    let mut drawings = model.drawings.iter();
+    let mut anchor = None;
     let mut extent = None;
     let mut relationship_id = None;
     loop {
@@ -820,8 +1111,12 @@ fn embedded_images<R: Read + Seek>(
                 next_paragraph += 1;
             }
             Event::Empty(event) if event.name().as_ref() == b"w:p" => next_paragraph += 1,
+            Event::Empty(event) if event.name().as_ref() == b"w:drawing" => {
+                drawings.next();
+            }
             Event::Start(event) if event.name().as_ref() == b"w:drawing" => {
                 in_drawing = true;
+                anchor = drawings.next().copied();
                 extent = None;
                 relationship_id = None;
             }
@@ -843,7 +1138,7 @@ fn embedded_images<R: Read + Seek>(
                     .take()
                     .and_then(|id| relationships.get(&id).cloned())
                 {
-                    references.push((name, paragraph_index, extent));
+                    references.push((name, paragraph_index, extent, anchor));
                 }
                 in_drawing = false;
             }
@@ -853,7 +1148,7 @@ fn embedded_images<R: Read + Seek>(
     }
     let mut images = Vec::with_capacity(references.len());
     let mut total_bytes = 0;
-    for (name, paragraph_index, extent_emu) in references {
+    for (name, paragraph_index, extent_emu, anchor) in references {
         let Ok(mut entry) = archive.by_name(&name) else {
             continue;
         };
@@ -875,6 +1170,7 @@ fn embedded_images<R: Read + Seek>(
                 bytes,
                 paragraph_index,
                 extent_emu,
+                anchor,
             });
         }
     }
@@ -1030,8 +1326,9 @@ fn validate_package<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<(), D
 }
 
 fn verify_rebuilt_package(temp_path: &Path, expected_xml: &[u8]) -> Result<(), DocxError> {
-    let file = File::open(temp_path)?;
-    let mut archive = ZipArchive::new(file)?;
+    // Written by this program a moment ago, within the package limit.
+    let bytes = fs::read(temp_path)?;
+    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
     validate_package(&mut archive)?;
     let mut document_xml = Vec::new();
     archive
@@ -1268,7 +1565,12 @@ fn parse_styled_document(xml: &[u8], sheet: &StyleSheet) -> Result<DocumentModel
     let mut contextual = Vec::new();
     let mut blocks = Vec::new();
     let mut fonts = Vec::new();
-    let mut counters = ListCounters::default();
+    let mut page_breaks = Vec::new();
+    let mut drawings = Vec::new();
+    // For every open element, the group its child paragraphs belong to. Any
+    // other block between two paragraphs starts a new group.
+    let mut groups: Vec<usize> = vec![0];
+    let mut next_group = 1;
     let mut page_size: Option<BytesStart<'static>> = None;
     let mut page_margins: Option<BytesStart<'static>> = None;
     // Text boxes nest whole paragraphs and runs inside a run.
@@ -1292,10 +1594,23 @@ fn parse_styled_document(xml: &[u8], sheet: &StyleSheet) -> Result<DocumentModel
     loop {
         let raw = reader.read_event_into(&mut buffer)?;
         let is_start = matches!(raw, Event::Start(_));
+        if matches!(raw, Event::End(_)) && groups.len() > 1 {
+            groups.pop();
+        }
         match raw {
             Event::Start(event) | Event::Empty(event) => {
                 let qname = event.name();
                 let name = qname.as_ref();
+                let parent = groups.last_mut().expect("root group");
+                let group = *parent;
+                if name != b"w:p" && !is_marker(name) {
+                    *parent = next_group;
+                    next_group += 1;
+                }
+                if is_start {
+                    groups.push(next_group);
+                    next_group += 1;
+                }
                 if old_props > 0 {
                     old_props += usize::from(is_start);
                     buffer.clear();
@@ -1308,6 +1623,16 @@ fn parse_styled_document(xml: &[u8], sheet: &StyleSheet) -> Result<DocumentModel
                     b"mc:Fallback" => fallback += usize::from(is_start),
                     b"w:pPr" => paragraph_props += usize::from(is_start),
                     b"w:rPr" => run_props += usize::from(is_start),
+                    b"w:sectPr" if paragraph_props > 0 => {
+                        if let Some(frame) = open_paragraphs.last() {
+                            paragraphs[frame.index].origin.section_end = true;
+                        }
+                    }
+                    b"w:ruby" => {
+                        if let Some(frame) = open_paragraphs.last() {
+                            paragraphs[frame.index].origin.solid = true;
+                        }
+                    }
                     b"w:pgSz" if page_size.is_none() => page_size = Some(event.to_owned()),
                     b"w:pgMar" if page_margins.is_none() => page_margins = Some(event.to_owned()),
                     // Inside w:pPr this is the paragraph mark, not a run.
@@ -1347,7 +1672,17 @@ fn parse_styled_document(xml: &[u8], sheet: &StyleSheet) -> Result<DocumentModel
                     }
                     b"w:p" => {
                         let index = paragraphs.len();
-                        paragraphs.push(Paragraph::default());
+                        paragraphs.push(Paragraph {
+                            key: index,
+                            origin: ParagraphOrigin {
+                                heads: vec![index],
+                                props: index,
+                                group,
+                                in_box: !open_paragraphs.is_empty(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        });
                         contextual.push(Default::default());
                         if fallback == 0 {
                             if let Some(cell) = current_table_cell.as_mut() {
@@ -1366,7 +1701,6 @@ fn parse_styled_document(xml: &[u8], sheet: &StyleSheet) -> Result<DocumentModel
                             let (alignment, layout, style) = sheet.paragraph_layout(
                                 &ParaProps::default(),
                                 &RunProps::default(),
-                                &mut counters,
                                 &mut fonts,
                             );
                             paragraphs[index].alignment = alignment;
@@ -1390,9 +1724,17 @@ fn parse_styled_document(xml: &[u8], sheet: &StyleSheet) -> Result<DocumentModel
                         let is_text = name == b"w:t";
                         if !is_text && character.is_none() {
                             run.sequence = TextSequence::Closed;
-                            if is_page_break(&event) {
-                                if let Some(frame) = open_paragraphs.last() {
-                                    paragraphs[frame.index].page_break_after = true;
+                            if let Some(frame) = open_paragraphs.last() {
+                                let paragraph = &mut paragraphs[frame.index];
+                                let anchor = Anchor {
+                                    paragraph: frame.index,
+                                    after: paragraph.fragments.last().map(|f| f.id),
+                                };
+                                if is_page_break(&event) {
+                                    paragraph.page_break_after = true;
+                                    page_breaks.push(anchor);
+                                } else if name == b"w:drawing" {
+                                    drawings.push(anchor);
                                 }
                             }
                         } else {
@@ -1417,6 +1759,7 @@ fn parse_styled_document(xml: &[u8], sheet: &StyleSheet) -> Result<DocumentModel
                                     font_size_half_points: None,
                                     format: RunFormat::default(),
                                     style: RunStyle::default(),
+                                    look: None,
                                 });
                                 next_id += 1;
                             }
@@ -1448,14 +1791,13 @@ fn parse_styled_document(xml: &[u8], sheet: &StyleSheet) -> Result<DocumentModel
                 }
                 b"w:p" => {
                     if let Some(frame) = open_paragraphs.pop() {
-                        let (alignment, layout, style) = sheet.paragraph_layout(
-                            &frame.props,
-                            &frame.mark,
-                            &mut counters,
-                            &mut fonts,
-                        );
-                        paragraphs[frame.index].alignment = alignment;
-                        paragraphs[frame.index].layout = layout;
+                        let (alignment, layout, style) =
+                            sheet.paragraph_layout(&frame.props, &frame.mark, &mut fonts);
+                        let paragraph = &mut paragraphs[frame.index];
+                        paragraph.alignment = alignment;
+                        paragraph.layout = layout;
+                        paragraph.origin.size = frame.mark.size;
+                        paragraph.origin.format = frame.mark.explicit_format();
                         contextual[frame.index] = style;
                     }
                 }
@@ -1556,101 +1898,903 @@ fn parse_styled_document(xml: &[u8], sheet: &StyleSheet) -> Result<DocumentModel
             }
         }
     }
-    Ok(DocumentModel {
+    // Group numbers depend on unrelated elements; number them by appearance so
+    // that equal documents give equal models.
+    let mut known = HashMap::new();
+    for paragraph in &mut paragraphs {
+        let next = known.len();
+        paragraph.origin.group = *known.entry(paragraph.origin.group).or_insert(next);
+    }
+    let mut text_owners = vec![0; next_id];
+    for (index, paragraph) in paragraphs.iter().enumerate() {
+        for fragment in &paragraph.fragments {
+            text_owners[fragment.id] = index;
+        }
+    }
+    let mut model = DocumentModel {
+        text_owners: std::sync::Arc::new(text_owners),
+        next_key: paragraphs.len(),
         paragraphs,
         blocks,
         fonts,
         page,
+        page_breaks,
+        drawings,
+        lists: std::sync::Arc::new(sheet.lists.clone()),
+    };
+    model.number_lists();
+    Ok(model)
+}
+
+/// Elements allowed between two paragraphs that can still be joined: they mark
+/// positions and are equally valid inside a paragraph. Property elements come
+/// before the first paragraph.
+fn is_marker(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"w:bookmarkStart"
+            | b"w:bookmarkEnd"
+            | b"w:proofErr"
+            | b"w:permStart"
+            | b"w:permEnd"
+            | b"w:commentRangeStart"
+            | b"w:commentRangeEnd"
+    )
+}
+
+/// Formatting that differs from the source run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct RunEdit {
+    size: Option<u16>,
+    format: Option<RunFormat>,
+    /// Inherited attributes that need an explicit "off".
+    cancel: RunFormat,
+}
+
+/// What to write at one place of the source.
+#[derive(Clone, Copy)]
+enum Piece<'a> {
+    /// Text of a source node, or a part of it with its own formatting.
+    Text { text: &'a str, edit: RunEdit },
+    /// Text without a source node, written as a run of its own.
+    Typed {
+        text: &'a str,
+        edit: RunEdit,
+        look: Look,
+    },
+    /// End the paragraph and start one with the properties of `props`.
+    Break { props: usize },
+}
+
+/// Whose character properties typed text copies.
+#[derive(Clone, Copy)]
+enum Look {
+    /// The run of a source text node.
+    Text(usize),
+    /// The mark of a source paragraph.
+    Mark(usize),
+}
+
+/// The model laid out along the source: what follows the start of each source
+/// paragraph and what stands in place of each text node.
+struct Plan<'a> {
+    heads: Vec<Vec<Piece<'a>>>,
+    /// In front of each text node, still outside its text.
+    before: Vec<Vec<Piece<'a>>>,
+    texts: Vec<Vec<Piece<'a>>>,
+    /// Behind everything in each source paragraph, notes and images included.
+    tails: Vec<Vec<Piece<'a>>>,
+    /// Source paragraph whose properties to write at each start; `None` when
+    /// the paragraph continues the one before it.
+    starts: Vec<Option<usize>>,
+    /// Whether the end of each source paragraph is still an end.
+    ends: Vec<bool>,
+}
+
+fn run_edit(
+    fragment: &TextFragment,
+    size: Option<u16>,
+    format: RunFormat,
+    inherited: RunFormat,
+) -> Result<RunEdit, DocxError> {
+    let new_size = fragment
+        .font_size_half_points
+        .filter(|new| Some(*new) != size);
+    if new_size.is_some_and(|size| !(12..=144).contains(&size)) {
+        return Err(DocxError::UnsafeSave("font size must be 6–72 pt".into()));
+    }
+    // An attribute the user switched off may still be on in the style. The
+    // difference in the inherited part reveals it; an explicit "off" is
+    // written then.
+    let now = fragment.style.format;
+    let cancel = RunFormat {
+        bold: inherited.bold && !now.bold,
+        italic: inherited.italic && !now.italic,
+        underline: inherited.underline && !now.underline,
+        strike: inherited.strike && !now.strike,
+    };
+    let changed = fragment.format != format || cancel != RunFormat::default();
+    Ok(RunEdit {
+        size: new_size,
+        format: changed.then_some(fragment.format),
+        cancel,
     })
 }
 
-pub fn rewrite_text_nodes(
+/// A place between the elements of the source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Head(usize),
+    Before(usize),
+    Text(usize),
+    Tail(usize),
+}
+
+impl<'a> Plan<'a> {
+    fn push(&mut self, place: Place, piece: Piece<'a>) {
+        match place {
+            Place::Head(index) => self.heads[index].push(piece),
+            Place::Before(id) => self.before[id].push(piece),
+            Place::Text(id) => self.texts[id].push(piece),
+            Place::Tail(index) => self.tails[index].push(piece),
+        }
+    }
+
+    fn new(model: &'a DocumentModel, original: &DocumentModel) -> Result<Self, DocxError> {
+        let invalid = |reason: &str| DocxError::InvalidDocumentXml(reason.into());
+        let count = original.paragraphs.len();
+        let mut sources: Vec<(usize, &TextFragment)> = original
+            .paragraphs
+            .iter()
+            .enumerate()
+            .flat_map(|(index, paragraph)| paragraph.fragments.iter().map(move |f| (index, f)))
+            .collect();
+        sources.sort_by_key(|(_, fragment)| fragment.id);
+        let mut plan = Self {
+            heads: vec![Vec::new(); count],
+            before: vec![Vec::new(); sources.len()],
+            texts: vec![Vec::new(); sources.len()],
+            tails: vec![Vec::new(); count],
+            starts: vec![None; count],
+            ends: vec![true; count],
+        };
+        let mut seen = vec![false; count];
+        let mut last_head: Option<usize> = None;
+        // Where the next piece without a source node goes, and the source
+        // paragraph this place is in.
+        let mut place: Option<(Place, usize)> = None;
+        let owner_of = |fragment: &TextFragment| sources.get(fragment.id).map(|(owner, _)| *owner);
+        for (index, paragraph) in model.paragraphs.iter().enumerate() {
+            let origin = &paragraph.origin;
+            if origin.props >= count {
+                return Err(invalid("model contains more paragraphs than XML"));
+            }
+            for head in &origin.heads {
+                if *head >= count || std::mem::replace(&mut seen[*head], true) {
+                    return Err(invalid("a source paragraph is used twice"));
+                }
+            }
+            // The next source text after a position, in this paragraph or in
+            // the halves cut from it.
+            let next_text = |from: usize| -> Option<&TextFragment> {
+                let rest = paragraph.fragments[from..].iter();
+                rest.chain(
+                    model.paragraphs[index + 1..]
+                        .iter()
+                        .take_while(|next| next.origin.cut)
+                        .flat_map(|next| &next.fragments),
+                )
+                .find(|fragment| fragment.id != INSERTED)
+            };
+            let mut joined = origin.heads.iter().copied().peekable();
+            if origin.cut {
+                let (current, owner) =
+                    place.ok_or_else(|| invalid("a new paragraph has no place in the source"))?;
+                let target = match next_text(0) {
+                    // The cut goes through a text node: stay inside it.
+                    Some(next) if current == Place::Text(next.id) => current,
+                    // More text of the same source paragraph follows; what is
+                    // between them stays with the first half.
+                    Some(next) if owner_of(next) == Some(owner) => Place::Before(next.id),
+                    _ => Place::Tail(owner),
+                };
+                plan.push(
+                    target,
+                    Piece::Break {
+                        props: origin.props,
+                    },
+                );
+                place = Some((target, owner));
+            } else {
+                let first = joined
+                    .next()
+                    .ok_or_else(|| invalid("a new paragraph has no place in the source"))?;
+                plan.starts[first] = Some(origin.props);
+                place = Some((Place::Head(first), first));
+                last_head = Some(first);
+            }
+            // The others continue this paragraph, so the one before each of
+            // them does not end.
+            for head in joined.clone() {
+                if let Some(previous) = last_head.replace(head) {
+                    plan.ends[previous] = false;
+                }
+            }
+            for (position, fragment) in paragraph.fragments.iter().enumerate() {
+                if fragment.id == INSERTED {
+                    if fragment.text.is_empty() {
+                        continue;
+                    }
+                    let (look, edit) = match fragment.look {
+                        Some(id) => {
+                            let (_, source) = sources
+                                .get(id)
+                                .ok_or_else(|| invalid("typed text has no source look"))?;
+                            let edit = run_edit(
+                                fragment,
+                                source.font_size_half_points,
+                                source.format,
+                                source.style.format,
+                            )?;
+                            (Look::Text(id), edit)
+                        }
+                        None => {
+                            let mark = original
+                                .paragraphs
+                                .get(fragment.run_id)
+                                .ok_or_else(|| invalid("typed text has no paragraph"))?;
+                            let edit = run_edit(
+                                fragment,
+                                mark.origin.size,
+                                mark.origin.format,
+                                mark.layout.mark.format,
+                            )?;
+                            (Look::Mark(fragment.run_id), edit)
+                        }
+                    };
+                    let (current, mut owner) =
+                        place.ok_or_else(|| invalid("typed text has no place in the source"))?;
+                    let next = next_text(position + 1);
+                    let mut target = current;
+                    if !next.is_some_and(|next| owner_of(next) == Some(owner)) {
+                        // Nothing of this source paragraph follows. If the text
+                        // was typed into a joined empty one, it belongs there.
+                        let limit = next.and_then(owner_of).unwrap_or(usize::MAX);
+                        if let Some(head) = joined.next_if(|head| *head < limit) {
+                            owner = head;
+                        }
+                        target = Place::Tail(owner);
+                    }
+                    plan.push(
+                        target,
+                        Piece::Typed {
+                            text: &fragment.text,
+                            edit,
+                            look,
+                        },
+                    );
+                    place = Some((target, owner));
+                    continue;
+                }
+                let (owner, source) = sources
+                    .get(fragment.id)
+                    .ok_or_else(|| invalid("model contains more fragments than XML"))?;
+                while joined.next_if(|head| head <= owner).is_some() {}
+                let edit = run_edit(
+                    fragment,
+                    source.font_size_half_points,
+                    source.format,
+                    source.style.format,
+                )?;
+                plan.texts[fragment.id].push(Piece::Text {
+                    text: &fragment.text,
+                    edit,
+                });
+                place = Some((Place::Text(fragment.id), *owner));
+            }
+            if let Some(head) = joined.last() {
+                place = Some((Place::Tail(head), head));
+            }
+        }
+        let complete = seen.iter().all(|seen| *seen)
+            && plan
+                .texts
+                .iter()
+                .all(|pieces| matches!(pieces.first(), Some(Piece::Text { .. })));
+        if !complete {
+            return Err(invalid(
+                "model contains fewer paragraphs or fragments than XML",
+            ));
+        }
+        Ok(plan)
+    }
+}
+
+/// Start tag and `w:pPr` of a source paragraph.
+#[derive(Default)]
+struct SourceParagraph {
+    start: Option<BytesStart<'static>>,
+    props: Vec<Event<'static>>,
+}
+
+impl SourceParagraph {
+    /// Also collects the `w:rPr` of every run, in document order.
+    fn read_all(xml: &[u8]) -> Result<(Vec<Self>, Vec<Vec<Event<'static>>>), DocxError> {
+        let mut reader = Reader::from_reader(Cursor::new(xml));
+        reader.config_mut().trim_text(false);
+        let mut buffer = Vec::new();
+        let mut all: Vec<Self> = Vec::new();
+        let mut runs: Vec<Vec<Event<'static>>> = Vec::new();
+        // Whose first child comes next, and the depth inside its properties.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Owner {
+            None,
+            Paragraph,
+            Run(usize),
+        }
+        let mut waiting = Owner::None;
+        let mut depth = 0usize;
+        loop {
+            let event = reader.read_event_into(&mut buffer)?;
+            if depth > 0 {
+                match &event {
+                    Event::Start(_) => depth += 1,
+                    Event::End(_) => depth -= 1,
+                    _ => {}
+                }
+                match waiting {
+                    Owner::Run(index) => runs[index].push(event.into_owned()),
+                    _ => {
+                        if let Some(paragraph) = all.last_mut() {
+                            paragraph.props.push(event.into_owned());
+                        }
+                    }
+                }
+                if depth == 0 {
+                    waiting = Owner::None;
+                }
+                buffer.clear();
+                continue;
+            }
+            match &event {
+                Event::Eof => return Ok((all, runs)),
+                Event::Start(e) | Event::Empty(e) => {
+                    let is_start = matches!(event, Event::Start(_));
+                    let owner = std::mem::replace(&mut waiting, Owner::None);
+                    let name = e.name();
+                    match (name.as_ref(), owner) {
+                        (b"w:p", _) => {
+                            all.push(Self {
+                                start: Some(e.to_owned().into_owned()),
+                                props: Vec::new(),
+                            });
+                            if is_start {
+                                waiting = Owner::Paragraph;
+                            }
+                        }
+                        (b"w:r", _) if is_start => {
+                            waiting = Owner::Run(runs.len());
+                            runs.push(Vec::new());
+                        }
+                        (b"w:pPr", Owner::Paragraph) => {
+                            depth = usize::from(is_start);
+                            waiting = owner;
+                            if let Some(paragraph) = all.last_mut() {
+                                paragraph.props.push(event.into_owned());
+                            }
+                        }
+                        (b"w:rPr", Owner::Run(index)) => {
+                            depth = usize::from(is_start);
+                            waiting = owner;
+                            runs[index].push(event.into_owned());
+                        }
+                        _ => {}
+                    }
+                }
+                Event::End(_) => waiting = Owner::None,
+                _ => {}
+            }
+            buffer.clear();
+        }
+    }
+
+    /// Direct children of `w:pPr`, each with everything inside it.
+    fn children(&self) -> Vec<&[Event<'static>]> {
+        let mut children = Vec::new();
+        let mut depth = 0usize;
+        let mut from = 0;
+        for (index, event) in self.props.iter().enumerate() {
+            let before = depth;
+            match event {
+                Event::Start(_) => depth += 1,
+                Event::End(_) => depth -= 1,
+                _ => {}
+            }
+            if before == 1 && !matches!(event, Event::End(_)) {
+                from = index;
+            }
+            let closed = before == 2 && depth == 1;
+            let single = before == 1 && depth == 1;
+            if closed || single {
+                children.push(&self.props[from..=index]);
+            }
+        }
+        children
+    }
+
+    fn is_child(child: &[Event<'_>], names: &[&[u8]]) -> bool {
+        matches!(
+            child.first(),
+            Some(Event::Start(e) | Event::Empty(e)) if names.contains(&e.name().as_ref())
+        )
+    }
+
+    /// Start a paragraph that did not exist in the source.
+    fn write_new(&self, writer: &mut Writer<Vec<u8>>) -> Result<(), DocxError> {
+        let mut start = BytesStart::new("w:p");
+        if let Some(source) = &self.start {
+            // Paragraph ids must stay unique in the document.
+            for attribute in source.attributes().flatten() {
+                if !attribute.key.as_ref().starts_with(b"w14:") {
+                    start.push_attribute(attribute);
+                }
+            }
+        }
+        writer.write_event(Event::Start(start))?;
+        if self.props.is_empty() {
+            return Ok(());
+        }
+        writer.write_event(Event::Start(BytesStart::new("w:pPr")))?;
+        for child in self.children() {
+            if Self::is_child(child, &[b"w:rPr"]) {
+                write_run_properties(writer, &without_revisions(child), RunEdit::default())?;
+            } else if !Self::is_child(child, &[b"w:pageBreakBefore", b"w:sectPr", b"w:pPrChange"]) {
+                for event in child {
+                    writer.write_event(event.borrow())?;
+                }
+            }
+        }
+        writer.write_event(Event::End(BytesEnd::new("w:pPr")))?;
+        Ok(())
+    }
+
+    /// Character properties of the paragraph mark, for text typed into it.
+    fn mark_props(&self) -> Vec<Event<'static>> {
+        self.children()
+            .into_iter()
+            .find(|child| Self::is_child(child, &[b"w:rPr"]))
+            .map(without_revisions)
+            .unwrap_or_default()
+    }
+}
+
+/// A `w:rPr` without tracked changes: they describe the original text, and
+/// marks of inserted or deleted paragraphs are not allowed in a run at all.
+fn without_revisions(props: &[Event<'static>]) -> Vec<Event<'static>> {
+    let mut kept = Vec::with_capacity(props.len());
+    let mut skipped = 0usize;
+    for event in props {
+        match event {
+            Event::Start(_) if skipped > 0 => skipped += 1,
+            Event::End(_) if skipped > 0 => skipped -= 1,
+            _ if skipped > 0 => {}
+            Event::Start(e) | Event::Empty(e)
+                if matches!(
+                    e.name().as_ref(),
+                    b"w:ins" | b"w:del" | b"w:moveFrom" | b"w:moveTo" | b"w:rPrChange"
+                ) =>
+            {
+                skipped = usize::from(matches!(event, Event::Start(_)));
+            }
+            event => kept.push(event.clone()),
+        }
+    }
+    kept
+}
+
+/// A source run while its content is copied. It may be written as several runs
+/// when parts of its text got different formatting.
+struct OutputRun {
+    start: BytesStart<'static>,
+    /// The original `w:rPr`, copied verbatim unless the run is edited.
+    props: Vec<Event<'static>>,
+    props_pending: bool,
+    /// Formatting of the run now open in the output; `None` after typed text,
+    /// when the run was closed and not opened again yet.
+    edit: Option<RunEdit>,
+    sequence: TextSequence,
+    /// The text written last ends with a break; a following w:t would be read
+    /// as its continuation.
+    ends_with_break: bool,
+}
+
+impl OutputRun {
+    fn new(start: BytesStart<'static>, edit: RunEdit) -> Self {
+        Self {
+            start,
+            props: Vec::new(),
+            props_pending: true,
+            edit: Some(edit),
+            sequence: TextSequence::default(),
+            ends_with_break: false,
+        }
+    }
+
+    fn flush_props(&mut self, writer: &mut Writer<Vec<u8>>) -> Result<(), DocxError> {
+        if std::mem::take(&mut self.props_pending) {
+            write_run_properties(writer, &self.props, self.edit.unwrap_or_default())?;
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, writer: &mut Writer<Vec<u8>>, edit: RunEdit) -> Result<(), DocxError> {
+        writer.write_event(Event::Start(self.start.borrow()))?;
+        write_run_properties(writer, &self.props, edit)?;
+        self.edit = Some(edit);
+        self.ends_with_break = false;
+        Ok(())
+    }
+
+    /// Make sure following content is written with this formatting.
+    fn switch(&mut self, writer: &mut Writer<Vec<u8>>, edit: RunEdit) -> Result<(), DocxError> {
+        if self.edit != Some(edit) {
+            if self.edit.is_some() {
+                writer.write_event(Event::End(BytesEnd::new("w:r")))?;
+            }
+            self.open(writer, edit)?;
+        }
+        Ok(())
+    }
+}
+
+/// A source paragraph while its content is copied.
+struct OutputParagraph {
+    /// Open elements between the paragraph and the current place, such as a
+    /// hyperlink and the run in it.
+    open: Vec<BytesStart<'static>>,
+    /// Its own `w:pPr` was already written from the plan.
+    skip_props: bool,
+    index: usize,
+    ends: bool,
+}
+
+struct DocumentWriter<'a> {
+    writer: Writer<Vec<u8>>,
+    sources: Vec<SourceParagraph>,
+    /// Properties of every source run and the run of every text node.
+    run_props: Vec<Vec<Event<'static>>>,
+    text_runs: Vec<usize>,
+    plan: Plan<'a>,
+    paragraphs: Vec<OutputParagraph>,
+    runs: Vec<OutputRun>,
+}
+
+impl DocumentWriter<'_> {
+    /// Typed text as a complete run. Called between runs.
+    fn write_typed(&mut self, text: &str, edit: RunEdit, look: Look) -> Result<(), DocxError> {
+        let props = match look {
+            Look::Mark(paragraph) => self.sources[paragraph].mark_props(),
+            Look::Text(id) => self
+                .text_runs
+                .get(id)
+                .and_then(|run| self.run_props.get(*run))
+                .map(|props| without_revisions(props))
+                .unwrap_or_default(),
+        };
+        self.writer
+            .write_event(Event::Start(BytesStart::new("w:r")))?;
+        write_run_properties(&mut self.writer, &props, edit)?;
+        write_text_with_breaks(&mut self.writer, &BytesStart::new("w:t"), text, false)?;
+        self.writer.write_event(Event::End(BytesEnd::new("w:r")))?;
+        Ok(())
+    }
+
+    /// Pieces that stand between source elements.
+    fn write_between(&mut self, pieces: Vec<Piece<'_>>) -> Result<(), DocxError> {
+        for piece in pieces {
+            match piece {
+                Piece::Break { props } => self.break_paragraph(props)?,
+                Piece::Typed { text, edit, look } => {
+                    // Inside a text box the innermost open run may belong to the
+                    // paragraph around it.
+                    let in_run = self.paragraphs.last().is_some_and(|paragraph| {
+                        let mut open = paragraph.open.iter();
+                        open.any(|element| is_name(element.name().as_ref(), b"w:r"))
+                    });
+                    if let Some(run) = self.runs.last_mut().filter(|_| in_run) {
+                        if run.edit.take().is_some() {
+                            self.writer.write_event(Event::End(BytesEnd::new("w:r")))?;
+                        }
+                    }
+                    self.write_typed(text, edit, look)?;
+                }
+                Piece::Text { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Close everything up to the paragraph, start a new one and reopen it all.
+    fn break_paragraph(&mut self, props: usize) -> Result<(), DocxError> {
+        let paragraph = self
+            .paragraphs
+            .last()
+            .ok_or_else(|| DocxError::InvalidDocumentXml("text outside w:p".into()))?;
+        let run_open = self.runs.last().is_none_or(|run| run.edit.is_some());
+        for element in paragraph.open.iter().rev() {
+            if run_open || !is_name(element.name().as_ref(), b"w:r") {
+                self.writer.write_event(Event::End(element.to_end()))?;
+            }
+        }
+        self.writer.write_event(Event::End(BytesEnd::new("w:p")))?;
+        self.sources[props].write_new(&mut self.writer)?;
+        for element in &paragraph.open {
+            if is_name(element.name().as_ref(), b"w:r") {
+                if let Some(run) = self.runs.last_mut() {
+                    let edit = run.edit.unwrap_or_default();
+                    run.open(&mut self.writer, edit)?;
+                }
+            } else {
+                self.writer.write_event(Event::Start(element.borrow()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Start of a source paragraph. Returns false if the event itself was
+    /// written unchanged and nothing else has to happen.
+    fn start_paragraph(&mut self, index: usize, event: Event<'_>) -> Result<(), DocxError> {
+        let is_empty = matches!(event, Event::Empty(_));
+        let pieces = std::mem::take(&mut self.plan.heads[index]);
+        let start = self.plan.starts[index];
+        let ends = self.plan.ends[index];
+        if is_empty
+            && pieces.is_empty()
+            && ends
+            && start == Some(index)
+            && self.plan.tails[index].is_empty()
+        {
+            self.writer.write_event(event)?;
+            return Ok(());
+        }
+        if let (Some(props), Event::Start(tag) | Event::Empty(tag)) = (start, &event) {
+            self.writer.write_event(Event::Start(tag.borrow()))?;
+            for event in &self.sources[props].props {
+                self.writer.write_event(event.borrow())?;
+            }
+        }
+        self.paragraphs.push(OutputParagraph {
+            open: Vec::new(),
+            skip_props: true,
+            index,
+            ends,
+        });
+        self.write_between(pieces)?;
+        if is_empty {
+            self.end_paragraph()?;
+        }
+        Ok(())
+    }
+
+    fn end_paragraph(&mut self) -> Result<(), DocxError> {
+        if let Some(paragraph) = self.paragraphs.last() {
+            let pieces = std::mem::take(&mut self.plan.tails[paragraph.index]);
+            self.write_between(pieces)?;
+        }
+        if self.paragraphs.pop().is_none_or(|paragraph| paragraph.ends) {
+            self.writer.write_event(Event::End(BytesEnd::new("w:p")))?;
+        }
+        Ok(())
+    }
+
+    /// Everything the plan puts in place of one source text node.
+    fn write_text(
+        &mut self,
+        id: usize,
+        node: &BytesStart<'_>,
+        is_text: bool,
+    ) -> Result<(), DocxError> {
+        let pieces = self
+            .plan
+            .texts
+            .get_mut(id)
+            .map(std::mem::take)
+            .ok_or_else(|| {
+                DocxError::InvalidDocumentXml("model contains fewer fragments than XML".into())
+            })?;
+        let before = std::mem::take(&mut self.plan.before[id]);
+        self.write_between(before)?;
+        for (index, piece) in pieces.into_iter().enumerate() {
+            match piece {
+                Piece::Break { props } => self.break_paragraph(props)?,
+                Piece::Typed { .. } => self.write_between(vec![piece])?,
+                Piece::Text { text, edit } => {
+                    let keep_node = index == 0 && is_text;
+                    let mut after_break = false;
+                    if let Some(run) = self.runs.last_mut() {
+                        run.switch(&mut self.writer, edit)?;
+                        after_break = run.ends_with_break;
+                        run.ends_with_break = text.ends_with(['\n', '\t']);
+                    }
+                    if keep_node && after_break {
+                        write_text_node(&mut self.writer, node, "")?;
+                    }
+                    write_text_with_breaks(&mut self.writer, node, text, keep_node)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Rewrites text, paragraph borders and the run properties changed by the
+/// editor. Everything else in the document, including unknown elements, is
+/// copied through.
+pub fn rewrite_document_xml(
     original_xml: &[u8],
     model: &DocumentModel,
+    original: &DocumentModel,
 ) -> Result<Vec<u8>, DocxError> {
-    let replacements = model.texts_in_xml_order();
+    let plan = Plan::new(model, original)?;
+    // A run starts with the properties of its first text, which avoids an
+    // empty run before it.
+    let mut first_edits: HashMap<usize, RunEdit> = HashMap::new();
+    for fragment in original.paragraphs.iter().flat_map(|p| &p.fragments) {
+        if let Some(Piece::Text { edit, .. }) = plan.texts[fragment.id].first() {
+            first_edits.entry(fragment.run_id).or_insert(*edit);
+        }
+    }
+    let (sources, run_props) = SourceParagraph::read_all(original_xml)?;
+    let mut text_runs = vec![usize::MAX; plan.texts.len()];
+    for fragment in original.paragraphs.iter().flat_map(|p| &p.fragments) {
+        text_runs[fragment.id] = fragment.run_id;
+    }
+    if sources.len() != original.paragraphs.len() {
+        return Err(DocxError::InvalidDocumentXml(
+            "paragraphs do not match the XML".into(),
+        ));
+    }
+    let mut out = DocumentWriter {
+        writer: Writer::new(Vec::new()),
+        sources,
+        run_props,
+        text_runs,
+        plan,
+        paragraphs: Vec::new(),
+        runs: Vec::new(),
+    };
     let mut reader = Reader::from_reader(Cursor::new(original_xml));
     reader.config_mut().trim_text(false);
-    let mut writer = Writer::new(Vec::new());
     let mut buffer = Vec::new();
     let mut in_text = false;
-    let mut paragraph_props = 0usize;
-    // Per open run: fragment boundaries, and whether the text written last ends
-    // with a break (the next w:t would otherwise be read as its continuation).
-    let mut runs = vec![(TextSequence::default(), false)];
-    let mut replacement_index = 0;
-    let mut next_replacement = || {
-        let replacement = replacements.get(replacement_index).copied();
-        replacement_index += 1;
-        replacement.ok_or_else(|| {
-            DocxError::InvalidDocumentXml("model contains fewer fragments than XML".into())
-        })
-    };
+    let mut next_paragraph = 0usize;
+    let mut next_text = 0usize;
+    let mut next_run = 0usize;
+    // Depth inside the w:rPr that is being collected or the w:pPr skipped.
+    let mut props_depth = 0usize;
+    let mut skipped_depth = 0usize;
+    // Text directly inside a paragraph, without a run.
+    let mut loose = TextSequence::default();
 
     loop {
         let event = reader.read_event_into(&mut buffer)?;
         let is_start = matches!(event, Event::Start(_));
+        if skipped_depth > 0 {
+            match &event {
+                Event::Start(_) => skipped_depth += 1,
+                Event::End(_) => skipped_depth -= 1,
+                _ => {}
+            }
+            buffer.clear();
+            continue;
+        }
+        if let Some(run) = out.runs.last_mut().filter(|run| run.props_pending) {
+            let is_props = |name: &[u8]| is_name(name, b"w:rPr");
+            let collected = match &event {
+                Event::Start(e) if props_depth > 0 || is_props(e.name().as_ref()) => {
+                    props_depth += 1;
+                    true
+                }
+                Event::End(_) if props_depth > 0 => {
+                    props_depth -= 1;
+                    true
+                }
+                Event::Empty(e) => props_depth > 0 || is_props(e.name().as_ref()),
+                Event::Text(_) | Event::Comment(_) => true,
+                _ => false,
+            };
+            if collected {
+                run.props.push(event.into_owned());
+                buffer.clear();
+                continue;
+            }
+            run.flush_props(&mut out.writer)?;
+        }
         match event {
             Event::Start(ref start) | Event::Empty(ref start) => {
-                let nested = runs.len() > 1;
-                let (sequence, ends_with_break) = runs.last_mut().expect("sentinel run");
-                let is_text = is_name(start.name().as_ref(), b"w:t");
-                let is_break =
-                    !is_start && nested && paragraph_props == 0 && break_character(start).is_some();
-                if is_text {
+                let qname = start.name();
+                let name = qname.as_ref();
+                let nested = !out.runs.is_empty();
+                let sequence = out
+                    .runs
+                    .last_mut()
+                    .map_or(&mut loose, |run| &mut run.sequence);
+                if name == b"w:t" {
                     in_text = is_start;
                     if sequence.text() {
-                        if *ends_with_break {
-                            write_text_node(&mut writer, start, "")?;
-                        }
-                        let replacement = next_replacement()?;
-                        write_text_with_breaks(&mut writer, start, replacement, true)?;
-                        *ends_with_break = replacement.ends_with(['\n', '\t']);
+                        out.write_text(next_text, start, true)?;
+                        next_text += 1;
                     }
-                } else if is_break {
+                } else if !is_start && nested && break_character(start).is_some() {
                     if sequence.line_break() {
-                        let replacement = next_replacement()?;
-                        let node = BytesStart::new("w:t");
-                        write_text_with_breaks(&mut writer, &node, replacement, false)?;
-                        *ends_with_break = replacement.ends_with(['\n', '\t']);
+                        out.write_text(next_text, &BytesStart::new("w:t"), false)?;
+                        next_text += 1;
                     }
                 } else {
-                    if paragraph_props == 0 {
-                        *sequence = TextSequence::Closed;
-                        *ends_with_break = false;
+                    *sequence = TextSequence::Closed;
+                    if let Some(run) = out.runs.last_mut() {
+                        run.ends_with_break = false;
+                        if run.edit.is_none() {
+                            // Back from typed text to the content of this run.
+                            run.switch(&mut out.writer, RunEdit::default())?;
+                        }
                     }
-                    if is_start && is_name(start.name().as_ref(), b"w:pPr") {
-                        paragraph_props += 1;
-                    } else if is_start && is_name(start.name().as_ref(), b"w:r") {
-                        runs.push((TextSequence::default(), false));
+                    let direct = out
+                        .paragraphs
+                        .last_mut()
+                        .filter(|paragraph| paragraph.open.is_empty());
+                    if name == b"w:p" {
+                        out.start_paragraph(next_paragraph, event)?;
+                        next_paragraph += 1;
+                    } else if name == b"w:pPr"
+                        && direct.is_some_and(|p| std::mem::take(&mut p.skip_props))
+                    {
+                        skipped_depth = usize::from(is_start);
+                    } else {
+                        if is_start {
+                            let element = start.to_owned().into_owned();
+                            if let Some(paragraph) = out.paragraphs.last_mut() {
+                                paragraph.open.push(element.clone());
+                            }
+                            if name == b"w:r" {
+                                let edit = first_edits.get(&next_run).copied().unwrap_or_default();
+                                next_run += 1;
+                                out.runs.push(OutputRun::new(element, edit));
+                            }
+                        }
+                        out.writer.write_event(event)?;
                     }
-                    writer.write_event(event)?;
                 }
             }
             Event::End(ref end) => {
-                if is_name(end.name().as_ref(), b"w:t") {
-                    in_text = false;
-                } else {
-                    if is_name(end.name().as_ref(), b"w:pPr") {
-                        paragraph_props = paragraph_props.saturating_sub(1);
-                    } else if is_name(end.name().as_ref(), b"w:r") && runs.len() > 1 {
-                        runs.pop();
+                let qname = end.name();
+                match qname.as_ref() {
+                    b"w:t" => in_text = false,
+                    b"w:p" => out.end_paragraph()?,
+                    name => {
+                        let closed =
+                            name == b"w:r" && out.runs.pop().is_some_and(|run| run.edit.is_none());
+                        if let Some(paragraph) = out.paragraphs.last_mut() {
+                            paragraph.open.pop();
+                        }
+                        if !closed {
+                            out.writer.write_event(event)?;
+                        }
                     }
-                    writer.write_event(event)?;
                 }
             }
             Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) if in_text => {}
             Event::Eof => break,
-            other => writer.write_event(other)?,
+            other => out.writer.write_event(other)?,
         }
         buffer.clear();
     }
-    if replacement_index != replacements.len() {
+    if next_text != out.plan.texts.len() || next_paragraph != out.sources.len() {
         return Err(DocxError::InvalidDocumentXml(
             "model contains more fragments than XML".into(),
         ));
     }
-    Ok(writer.into_inner())
+    Ok(out.writer.into_inner())
 }
 
 fn write_text_node(
@@ -1709,239 +2853,163 @@ fn text_node_start<'a>(
     Ok(updated)
 }
 
-/// Rewrites text and only those run properties explicitly changed by the editor.
-/// A run may contain several w:t elements. The whole run receives one size.
-pub fn rewrite_document_xml(
-    original_xml: &[u8],
-    model: &DocumentModel,
-) -> Result<Vec<u8>, DocxError> {
-    let text_xml = rewrite_text_nodes(original_xml, model)?;
-    let edits = run_edits(model, &parse_document_xml(original_xml)?)?;
-    if edits.is_empty() {
-        return Ok(text_xml);
-    }
-    rewrite_run_properties(&text_xml, &edits)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct RunEdit {
-    size: Option<u16>,
-    format: Option<RunFormat>,
-}
-
-/// Collect changed runs, refusing two different values within one run.
-fn run_edits(
-    model: &DocumentModel,
-    original: &DocumentModel,
-) -> Result<HashMap<usize, RunEdit>, DocxError> {
-    let originals: HashMap<usize, (Option<u16>, RunFormat)> = original
-        .paragraphs
-        .iter()
-        .flat_map(|p| &p.fragments)
-        .map(|f| (f.run_id, (f.font_size_half_points, f.format)))
-        .collect();
-    let mut edits: HashMap<usize, RunEdit> = HashMap::new();
-    for fragment in model.paragraphs.iter().flat_map(|p| &p.fragments) {
-        let (old_size, old_format) = originals.get(&fragment.run_id).copied().unwrap_or_default();
-        let size = fragment
-            .font_size_half_points
-            .filter(|size| Some(*size) != old_size);
-        if size.is_some_and(|size| !(12..=144).contains(&size)) {
-            return Err(DocxError::UnsafeSave("font size must be 6–72 pt".into()));
-        }
-        let edit = RunEdit {
-            size,
-            format: (fragment.format != old_format).then_some(fragment.format),
-        };
-        if edits
-            .insert(fragment.run_id, edit)
-            .is_some_and(|previous| previous != edit)
-        {
-            return Err(DocxError::UnsafeSave(
-                "conflicting formatting within one run".into(),
-            ));
-        }
-    }
-    edits.retain(|_, edit| *edit != RunEdit::default());
-    Ok(edits)
-}
-
 const FORMAT_ELEMENTS: [&str; 4] = ["w:b", "w:i", "w:u", "w:strike"];
 
-impl RunFormat {
-    fn values(self) -> [bool; 4] {
-        [self.bold, self.italic, self.underline, self.strike]
-    }
-}
-
-/// Properties of the run being edited, open until its `w:rPr` ends.
-struct OpenRunProperties {
+/// Write a run's `w:rPr` (possibly absent) with the edit applied.
+fn write_run_properties(
+    writer: &mut Writer<Vec<u8>>,
+    props: &[Event<'static>],
     edit: RunEdit,
-    /// Format elements already copied because they hold the wanted value.
-    kept: [bool; 4],
-    /// Format elements dropped because they hold the opposite value.
-    dropped: [bool; 4],
-    written: bool,
-}
-
-impl OpenRunProperties {
-    fn new(edit: RunEdit) -> Self {
-        Self {
-            edit,
-            kept: [false; 4],
-            dropped: [false; 4],
-            written: false,
+) -> Result<(), DocxError> {
+    if edit == RunEdit::default() {
+        for event in props {
+            writer.write_event(event.borrow())?;
         }
+        return Ok(());
     }
-
-    fn finish(&mut self, writer: &mut Writer<Vec<u8>>) -> Result<(), DocxError> {
-        if std::mem::replace(&mut self.written, true) {
-            return Ok(());
-        }
-        if let Some(format) = self.edit.format {
-            for (index, enabled) in format.values().into_iter().enumerate() {
-                if self.kept[index] || !(enabled || self.dropped[index]) {
-                    continue;
-                }
-                let name = FORMAT_ELEMENTS[index];
-                let mut element = BytesStart::new(name);
-                match (name, enabled) {
-                    ("w:u", true) => element.push_attribute(("w:val", "single")),
-                    ("w:u", false) => element.push_attribute(("w:val", "none")),
-                    // An explicit "off" also wins over a bold paragraph style.
-                    (_, false) => element.push_attribute(("w:val", "0")),
-                    (_, true) => {}
-                }
-                writer.write_event(Event::Empty(element))?;
-            }
-        }
-        if let Some(size) = self.edit.size {
-            let mut element = BytesStart::new("w:sz");
-            element.push_attribute(("w:val", size.to_string().as_str()));
-            writer.write_event(Event::Empty(element))?;
-        }
-        Ok(())
-    }
-}
-
-fn rewrite_run_properties(
-    xml: &[u8],
-    edits: &HashMap<usize, RunEdit>,
-) -> Result<Vec<u8>, DocxError> {
-    let mut reader = Reader::from_reader(Cursor::new(xml));
-    reader.config_mut().trim_text(false);
-    let mut writer = Writer::new(Vec::new());
-    let mut buf = Vec::new();
-    let mut run_index = 0usize;
-    // A run was opened and its first child has not been seen yet.
-    let mut pending: Option<RunEdit> = None;
-    let mut open: Option<OpenRunProperties> = None;
-    let mut old_props = 0usize;
-    loop {
-        let event = reader.read_event_into(&mut buf)?;
-        if let Some(edit) = pending {
-            match &event {
-                Event::Text(_) | Event::Comment(_) => {
-                    writer.write_event(event)?;
-                    buf.clear();
-                    continue;
-                }
-                Event::Start(e) if is_name(e.name().as_ref(), b"w:rPr") => {
-                    writer.write_event(event)?;
-                    open = Some(OpenRunProperties::new(edit));
-                    pending = None;
-                    buf.clear();
-                    continue;
-                }
-                other => {
-                    pending = None;
-                    writer.write_event(Event::Start(BytesStart::new("w:rPr")))?;
-                    OpenRunProperties::new(edit).finish(&mut writer)?;
-                    writer.write_event(Event::End(BytesEnd::new("w:rPr")))?;
-                    if matches!(other, Event::Empty(e) if is_name(e.name().as_ref(), b"w:rPr")) {
-                        buf.clear();
-                        continue;
-                    }
-                }
-            }
-        }
-        if let Some(props) = open.as_mut() {
-            if old_props > 0 {
-                match &event {
-                    Event::Start(_) => old_props += 1,
-                    Event::End(_) => old_props -= 1,
-                    Event::Eof => {
-                        return Err(DocxError::InvalidDocumentXml("unterminated w:rPr".into()))
-                    }
-                    _ => {}
-                }
-                writer.write_event(event)?;
-                buf.clear();
-                continue;
-            }
-            let is_start = matches!(event, Event::Start(_));
-            let keep = match &event {
-                Event::Start(e) | Event::Empty(e) => {
-                    let element = e.name();
-                    let format_index = FORMAT_ELEMENTS
-                        .iter()
-                        .position(|name| name.as_bytes() == element.as_ref());
-                    if let (Some(index), Some(format)) = (format_index, props.edit.format) {
-                        // Keep e.g. a dotted underline when only bold changed.
-                        let keep = !is_start && flag(e) == format.values()[index];
-                        if keep {
-                            props.kept[index] = true;
-                        } else {
-                            props.dropped[index] = true;
-                        }
-                        keep
-                    } else if element.as_ref() == b"w:rPrChange" {
-                        // Must stay the last child of w:rPr.
-                        props.finish(&mut writer)?;
-                        old_props = usize::from(is_start);
-                        true
-                    } else {
-                        !(props.edit.size.is_some() && element.as_ref() == b"w:sz")
-                    }
-                }
-                Event::End(e) if is_name(e.name().as_ref(), b"w:rPr") => {
-                    props.finish(&mut writer)?;
-                    open = None;
-                    true
-                }
-                Event::End(e) => {
-                    let element = e.name();
-                    let edited = (props.edit.format.is_some()
-                        && FORMAT_ELEMENTS
-                            .iter()
-                            .any(|name| name.as_bytes() == element.as_ref()))
-                        || (props.edit.size.is_some() && element.as_ref() == b"w:sz");
-                    !edited
-                }
-                Event::Eof => {
-                    return Err(DocxError::InvalidDocumentXml("unterminated w:rPr".into()))
-                }
-                _ => true,
-            };
-            if keep {
-                writer.write_event(event)?;
-            }
-            buf.clear();
+    let flags = |format: RunFormat| [format.bold, format.italic, format.underline, format.strike];
+    let wanted = edit.format.map(flags);
+    // Also set below for elements that are dropped while they were on.
+    let mut write_off = flags(edit.cancel);
+    // Elements already holding the wanted value are kept, so for instance a
+    // dotted underline survives switching bold.
+    let mut kept = [false; 4];
+    let mut copied: Vec<&Event<'static>> = Vec::new();
+    let mut change: Vec<&Event<'static>> = Vec::new();
+    let mut depth = 0usize;
+    let mut skipping = false;
+    for event in props {
+        let (opens, closes) = (
+            matches!(event, Event::Start(_)),
+            matches!(event, Event::End(_)),
+        );
+        depth -= usize::from(closes);
+        let at = depth;
+        depth += usize::from(opens);
+        if at == 0 {
+            // The w:rPr element itself is written below.
             continue;
         }
-        match event {
-            Event::Eof => break,
-            event => {
-                if matches!(&event, Event::Start(e) if is_name(e.name().as_ref(), b"w:r")) {
-                    pending = edits.get(&run_index).copied();
-                    run_index += 1;
+        if at == 1 {
+            skipping = false;
+            if let Event::Start(e) | Event::Empty(e) = event {
+                let name = e.name();
+                let index = FORMAT_ELEMENTS
+                    .iter()
+                    .position(|element| element.as_bytes() == name.as_ref());
+                if let (Some(index), Some(wanted)) = (index, wanted) {
+                    if !opens && flag(e) == wanted[index] {
+                        kept[index] = true;
+                    } else {
+                        skipping = true;
+                        write_off[index] = true;
+                    }
+                } else if edit.size.is_some() && name.as_ref() == b"w:sz" {
+                    skipping = true;
+                } else if name.as_ref() == b"w:rPrChange" || !change.is_empty() {
+                    // Tracked old formatting must stay the last child.
+                    change.push(event);
+                    continue;
                 }
-                writer.write_event(event)?;
             }
         }
-        buf.clear();
+        if skipping {
+            continue;
+        }
+        if change.is_empty() {
+            copied.push(event);
+        } else {
+            change.push(event);
+        }
     }
-    Ok(writer.into_inner())
+    // Children with their place in the schema; new ones go where they belong.
+    let mut children: Vec<(usize, Vec<Event<'_>>)> = Vec::new();
+    let mut depth = 0usize;
+    for event in copied {
+        depth -= usize::from(matches!(event, Event::End(_)));
+        match (event, children.last_mut()) {
+            (Event::Start(e) | Event::Empty(e), _) if depth == 0 => {
+                let place = run_property_place(e.name().as_ref());
+                children.push((place, vec![event.borrow()]));
+            }
+            (_, Some((_, child))) => child.push(event.borrow()),
+            (_, None) => {}
+        }
+        depth += usize::from(matches!(event, Event::Start(_)));
+    }
+    let mut insert = |element: BytesStart<'static>| {
+        let place = run_property_place(element.name().as_ref());
+        let after = children.iter().position(|(other, _)| *other > place);
+        let at = after.unwrap_or(children.len());
+        children.insert(at, (place, vec![Event::Empty(element)]));
+    };
+    for (index, enabled) in wanted.into_iter().flatten().enumerate() {
+        if kept[index] || !(enabled || write_off[index]) {
+            continue;
+        }
+        let name = FORMAT_ELEMENTS[index];
+        let mut element = BytesStart::new(name);
+        match (name, enabled) {
+            ("w:u", true) => element.push_attribute(("w:val", "single")),
+            ("w:u", false) => element.push_attribute(("w:val", "none")),
+            // An explicit "off" also wins over a bold paragraph style.
+            (_, false) => element.push_attribute(("w:val", "0")),
+            (_, true) => {}
+        }
+        insert(element);
+    }
+    if let Some(size) = edit.size {
+        let mut element = BytesStart::new("w:sz");
+        element.push_attribute(("w:val", size.to_string().as_str()));
+        insert(element);
+    }
+    writer.write_event(Event::Start(BytesStart::new("w:rPr")))?;
+    for event in children.into_iter().flat_map(|(_, child)| child) {
+        writer.write_event(event)?;
+    }
+    for event in change {
+        writer.write_event(event.borrow())?;
+    }
+    writer.write_event(Event::End(BytesEnd::new("w:rPr")))?;
+    Ok(())
+}
+
+/// Position of a child of `w:rPr` in the schema. Unknown ones stay last.
+fn run_property_place(name: &[u8]) -> usize {
+    const ORDER: [&str; 30] = [
+        "w:rStyle",
+        "w:rFonts",
+        "w:b",
+        "w:bCs",
+        "w:i",
+        "w:iCs",
+        "w:caps",
+        "w:smallCaps",
+        "w:strike",
+        "w:dstrike",
+        "w:outline",
+        "w:shadow",
+        "w:emboss",
+        "w:imprint",
+        "w:noProof",
+        "w:snapToGrid",
+        "w:vanish",
+        "w:webHidden",
+        "w:color",
+        "w:spacing",
+        "w:w",
+        "w:kern",
+        "w:position",
+        "w:sz",
+        "w:szCs",
+        "w:highlight",
+        "w:u",
+        "w:effect",
+        "w:bdr",
+        "w:shd",
+    ];
+    let known = ORDER.iter().position(|known| known.as_bytes() == name);
+    known.unwrap_or(ORDER.len())
 }
 
 #[cfg(test)]
@@ -1950,6 +3018,56 @@ mod tests {
     use std::io::Write;
 
     const XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t xml:space="preserve">Hello </w:t></w:r><w:r><w:t>world</w:t></w:r></w:p></w:body></w:document>"#;
+
+    fn rewrite(xml: &[u8], model: &DocumentModel) -> Result<Vec<u8>, DocxError> {
+        super::rewrite_document_xml(xml, model, &parse_document_xml(xml)?)
+    }
+
+    fn whole(model: &DocumentModel) -> (DocPosition, DocPosition) {
+        (DocPosition::default(), model.end())
+    }
+
+    /// Format the whole paragraph text that came from one source node.
+    fn set_format(model: &mut DocumentModel, id: usize, format: RunFormat) -> bool {
+        let (paragraph, start, length) = model
+            .paragraphs
+            .iter()
+            .enumerate()
+            .find_map(|(index, paragraph)| {
+                let mut start = 0;
+                paragraph.fragments.iter().find_map(|fragment| {
+                    let length = fragment.text.chars().count();
+                    start += length;
+                    (fragment.id == id).then_some((index, start - length, length))
+                })
+            })
+            .unwrap();
+        let at = |offset| DocPosition { paragraph, offset };
+        model.format_range(
+            at(start),
+            at(start + length),
+            FormatChange {
+                size: None,
+                bold: Some(format.bold),
+                italic: Some(format.italic),
+                underline: Some(format.underline),
+                strike: Some(format.strike),
+            },
+        )
+    }
+
+    fn resize(model: &mut DocumentModel, size: u16) -> bool {
+        let (start, end) = whole(model);
+        let size = Some(size);
+        model.format_range(
+            start,
+            end,
+            FormatChange {
+                size,
+                ..Default::default()
+            },
+        )
+    }
 
     fn fixture(path: &Path) {
         fixture_with_parts(path, XML.as_bytes(), &[]);
@@ -2026,7 +3144,7 @@ mod tests {
     fn rewrites_text_without_damaging_attributes() {
         let mut model = parse_document_xml(XML.as_bytes()).unwrap();
         model.fragment_mut(1).unwrap().text = "XML & ZIP".into();
-        let rewritten = rewrite_text_nodes(XML.as_bytes(), &model).unwrap();
+        let rewritten = rewrite(XML.as_bytes(), &model).unwrap();
         let text = String::from_utf8(rewritten).unwrap();
         assert!(text.contains("xml:space=\"preserve\""));
         assert!(text.contains("XML &amp; ZIP"));
@@ -2037,7 +3155,7 @@ mod tests {
     fn deleted_text_nodes_keep_their_identity_after_save_and_reopen() {
         let mut model = parse_document_xml(XML.as_bytes()).unwrap();
         model.fragment_mut(0).unwrap().text.clear();
-        let rewritten = rewrite_document_xml(XML.as_bytes(), &model).unwrap();
+        let rewritten = rewrite(XML.as_bytes(), &model).unwrap();
         assert_eq!(parse_document_xml(&rewritten).unwrap(), model);
     }
 
@@ -2048,7 +3166,7 @@ mod tests {
         assert_eq!(model.paragraphs[0].fragments.len(), 3);
         model.fragment_mut(0).unwrap().text = " First ".into();
         model.fragment_mut(1).unwrap().text = "Second".into();
-        let rewritten = rewrite_document_xml(xml, &model).unwrap();
+        let rewritten = rewrite(xml, &model).unwrap();
         assert_eq!(parse_document_xml(&rewritten).unwrap(), model);
         assert!(String::from_utf8(rewritten)
             .unwrap()
@@ -2060,7 +3178,7 @@ mod tests {
         let xml = XML.replace(" xml:space=\"preserve\"", "");
         let mut model = parse_document_xml(xml.as_bytes()).unwrap();
         model.fragment_mut(1).unwrap().text = " replacement ".into();
-        let rewritten = rewrite_document_xml(xml.as_bytes(), &model).unwrap();
+        let rewritten = rewrite(xml.as_bytes(), &model).unwrap();
         let output = String::from_utf8(rewritten).unwrap();
         assert!(output.contains("<w:t xml:space=\"preserve\"> replacement </w:t>"));
         assert_eq!(parse_document_xml(output.as_bytes()).unwrap(), model);
@@ -2078,12 +3196,12 @@ mod tests {
             model.paragraphs[0].fragments[1].font_size_half_points,
             Some(24)
         );
-        assert!(model.set_run_font_size(0, 36));
+        assert!(resize(&mut model, 36));
         assert_eq!(
             model.paragraphs[0].fragments[1].font_size_half_points,
             Some(36)
         );
-        let rewritten = rewrite_document_xml(xml, &model).unwrap();
+        let rewritten = rewrite(xml, &model).unwrap();
         let output = String::from_utf8(rewritten.clone()).unwrap();
         assert!(output.contains("<w:b/>") || output.contains("<w:b />"));
         assert!(output.contains("w:sz w:val=\"36\""));
@@ -2098,8 +3216,8 @@ mod tests {
     fn inserts_missing_run_properties_without_touching_unicode() {
         let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Русский текст ✓</w:t></w:r></w:p></w:body></w:document>"#;
         let mut model = parse_document_xml(xml.as_bytes()).unwrap();
-        assert!(model.set_run_font_size(0, 28));
-        let rewritten = rewrite_document_xml(xml.as_bytes(), &model).unwrap();
+        assert!(resize(&mut model, 28));
+        let rewritten = rewrite(xml.as_bytes(), &model).unwrap();
         let roundtrip = parse_document_xml(&rewritten).unwrap();
         assert_eq!(roundtrip.paragraphs[0].fragments[0].text, "Русский текст ✓");
         assert_eq!(
@@ -2151,16 +3269,22 @@ mod tests {
             ],
         );
 
-        let package = DocxPackage::open(&input).unwrap();
+        let mut package = DocxPackage::open(&input).unwrap();
+        assert!(package.images.iter().all(|image| image.anchor.is_some()));
+        for image in &mut package.images {
+            image.anchor = None;
+        }
         assert_eq!(
             package.images,
             vec![
                 DocxImage {
+                    anchor: None,
                     bytes: png.to_vec(),
                     paragraph_index: 1,
                     extent_emu: Some((914400, 457200))
                 },
                 DocxImage {
+                    anchor: None,
                     bytes: png.to_vec(),
                     paragraph_index: 2,
                     extent_emu: Some((914400, 457200))
@@ -2422,9 +3546,9 @@ mod tests {
     fn bulk_font_change_including_table_runs_roundtrips() {
         let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Русский ✓</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#;
         let mut model = parse_document_xml(xml.as_bytes()).unwrap();
-        assert!(model.set_all_run_font_sizes(36));
-        assert!(!model.set_all_run_font_sizes(36));
-        let rewritten = rewrite_document_xml(xml.as_bytes(), &model).unwrap();
+        assert!(resize(&mut model, 36));
+        assert!(!resize(&mut model, 36));
+        let rewritten = rewrite(xml.as_bytes(), &model).unwrap();
         let reparsed = parse_document_xml(&rewritten).unwrap();
         assert_eq!(reparsed.paragraphs[0].fragments[0].text, "Русский ✓");
         assert!(reparsed
@@ -2432,7 +3556,8 @@ mod tests {
             .iter()
             .flat_map(|p| p.fragments.iter())
             .all(|f| f.font_size_half_points == Some(36)));
-        assert_eq!(reparsed.common_font_size(), Some(36));
+        let (start, end) = whole(&reparsed);
+        assert_eq!(reparsed.range_format(start, end).0, Some(36));
     }
     #[test]
     fn line_breaks_are_parsed_rewritten_and_round_trip_as_text() {
@@ -2446,7 +3571,7 @@ mod tests {
             .collect::<String>();
         assert_eq!(text, "One\nTwo\nThree");
 
-        let rewritten = rewrite_document_xml(xml, &model).unwrap();
+        let rewritten = rewrite(xml, &model).unwrap();
         let rewritten_text = String::from_utf8_lossy(&rewritten);
         assert!(rewritten_text.contains("<w:br/>"));
         let reparsed = parse_document_xml(&rewritten).unwrap();
@@ -2465,7 +3590,8 @@ mod tests {
         let mut model = parse_document_xml(xml.as_bytes()).unwrap();
         let format = model.paragraphs[0].fragments[0].format;
         assert!(format.bold && format.italic && format.underline && format.strike);
-        assert!(model.set_run_format(
+        assert!(set_format(
+            &mut model,
             0,
             RunFormat {
                 bold: false,
@@ -2474,7 +3600,7 @@ mod tests {
                 strike: true
             }
         ));
-        let rewritten = rewrite_document_xml(xml.as_bytes(), &model).unwrap();
+        let rewritten = rewrite(xml.as_bytes(), &model).unwrap();
         let reparsed = parse_document_xml(&rewritten).unwrap();
         let format = reparsed.paragraphs[0].fragments[0].format;
         assert!(!format.bold && format.italic && !format.underline && format.strike);
@@ -2603,7 +3729,7 @@ mod tests {
                 .find(|f| f.text == text)
                 .unwrap()
                 .id;
-            assert!(package.model.set_run_format(id, bold));
+            assert!(set_format(&mut package.model, id, bold));
         }
         let path = package.source_path().to_path_buf();
         package.save(&path).unwrap();
@@ -2618,7 +3744,7 @@ mod tests {
             formats,
             [
                 ("Before", true),
-                ("After", true),
+                ("After", false),
                 ("Box", false),
                 ("Box", false),
                 ("Next", true)
@@ -2650,15 +3776,15 @@ mod tests {
         let mut format = model.paragraphs[0].fragments[0].format;
         assert!(!format.italic, "tracked old formatting is not current");
         format.strike = true;
-        assert!(model.set_run_format(0, format));
-        let output = rewrite_document_xml(xml.as_bytes(), &model).unwrap();
+        assert!(set_format(&mut model, 0, format));
+        let output = rewrite(xml.as_bytes(), &model).unwrap();
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains(r#"<w:rPr><w:b w:val="0"/><w:u w:val="dotted"/><w:strike/><w:rPrChange><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr>"#), "{output}");
+        assert!(output.contains(r#"<w:rPr><w:b w:val="0"/><w:strike/><w:u w:val="dotted"/><w:rPrChange><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr>"#), "{output}");
         // Switching off bold must hold even where the style is bold.
         let xml = body("<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>X</w:t></w:r></w:p>");
         let mut model = parse_document_xml(xml.as_bytes()).unwrap();
-        assert!(model.set_run_format(0, RunFormat::default()));
-        let output = rewrite_document_xml(xml.as_bytes(), &model).unwrap();
+        assert!(set_format(&mut model, 0, RunFormat::default()));
+        let output = rewrite(xml.as_bytes(), &model).unwrap();
         assert!(String::from_utf8(output)
             .unwrap()
             .contains(r#"<w:b w:val="0"/>"#));
@@ -2712,5 +3838,536 @@ mod tests {
         assert!(xml.contains("<w:instrText>IF 1 &lt; 2 &amp; 3</w:instrText>"));
         let unknown = body("<w:p><w:r><w:t>&unknown;</w:t></w:r></w:p>");
         assert!(parse_document_xml(unknown.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn formatting_applies_to_the_selected_characters_only_and_is_saved() {
+        let (_folder, mut package) = package_with(
+            r#"<w:p><w:r w:rsidR="1"><w:rPr><w:i/><w:lang w:val="ru-RU"/></w:rPr><w:t>Один два три</w:t></w:r><w:r><w:t>!</w:t></w:r></w:p><w:p><w:r><w:t>Второй</w:t><w:br/><w:t>абзац</w:t></w:r></w:p>"#,
+            &[],
+        );
+        let path = package.source_path().to_path_buf();
+        let at = |paragraph, offset| DocPosition { paragraph, offset };
+        let bold = FormatChange {
+            bold: Some(true),
+            ..Default::default()
+        };
+        let runs = |model: &DocumentModel, paragraph: usize| {
+            model.paragraphs[paragraph]
+                .fragments
+                .iter()
+                .map(|f| {
+                    (
+                        f.text.clone(),
+                        f.format.bold,
+                        f.format.italic,
+                        f.font_size_half_points,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let unchanged = package.model.clone();
+        assert!(package.model.format_range(at(0, 5), at(0, 8), bold));
+        assert!(!package.model.format_range(at(0, 5), at(0, 8), bold));
+        // Across paragraphs, from the middle of one to the middle of the next.
+        let size = FormatChange {
+            size: Some(40),
+            ..Default::default()
+        };
+        assert!(package.model.format_range(at(0, 9), at(1, 9), size));
+        let expected_first = [
+            ("Один ".to_owned(), false, true, None),
+            ("два".into(), true, true, None),
+            (" ".into(), false, true, None),
+            ("три".into(), false, true, Some(40)),
+            ("!".into(), false, false, Some(40)),
+        ];
+        assert_eq!(runs(&package.model, 0), expected_first);
+        assert!(package.model.range_format(at(0, 5), at(0, 8)).1.bold);
+        assert!(!package.model.range_format(at(0, 0), at(0, 8)).1.bold);
+        assert_eq!(package.model.range_format(at(0, 9), at(1, 9)).0, Some(40));
+        for _ in 0..2 {
+            package.save(&path).unwrap();
+        }
+        let reopened = DocxPackage::open(&path).unwrap();
+        assert_eq!(runs(&reopened.model, 0), expected_first);
+        assert_eq!(reopened.model.paragraphs[1].text(), "Второй\nабзац");
+        let xml = String::from_utf8(reopened.original_document_xml).unwrap();
+        assert_eq!(xml.matches(r#"<w:r w:rsidR="1">"#).count(), 4);
+        assert_eq!(xml.matches(r#"<w:lang w:val="ru-RU"/>"#).count(), 4);
+        // Undo to a state from before both edits and saves.
+        package.model = unchanged.clone();
+        package.save(&path).unwrap();
+        assert!(DocxPackage::open(&path)
+            .unwrap()
+            .model
+            .same_content(&unchanged));
+        // Undoing the format in the editor joins the pieces again.
+        let mut model = unchanged.clone();
+        model.format_range(at(0, 5), at(0, 8), bold);
+        model.format_range(
+            at(0, 0),
+            at(0, 12),
+            FormatChange {
+                bold: Some(false),
+                ..Default::default()
+            },
+        );
+        assert_eq!(model.paragraphs[0].fragments.len(), 2);
+    }
+
+    #[test]
+    fn bold_from_a_style_can_be_switched_off_for_a_selection() {
+        let styles = br#"<w:styles><w:style w:type="paragraph" w:styleId="H"><w:rPr><w:b/></w:rPr></w:style></w:styles>"#;
+        let (_folder, mut package) = package_with(
+            r#"<w:p><w:pPr><w:pStyle w:val="H"/></w:pPr><w:r><w:t>Заголовок</w:t></w:r></w:p>"#,
+            &[("word/styles.xml", styles)],
+        );
+        let path = package.source_path().to_path_buf();
+        let at = |offset| DocPosition {
+            paragraph: 0,
+            offset,
+        };
+        let off = FormatChange {
+            bold: Some(false),
+            ..Default::default()
+        };
+        assert!(package.model.format_range(at(0), at(4), off));
+        package.save(&path).unwrap();
+        let reopened = DocxPackage::open(&path).unwrap();
+        let bold: Vec<_> = reopened.model.paragraphs[0]
+            .fragments
+            .iter()
+            .map(|f| (f.text.as_str(), f.visible_format().bold))
+            .collect();
+        assert_eq!(bold, [("Заго", false), ("ловок", true)]);
+    }
+
+    #[test]
+    fn replacing_a_selection_joins_its_ends_and_returns_the_caret() {
+        let xml = body(
+            "<w:p><w:r><w:t>Первый</w:t></w:r></w:p><w:p/><w:p><w:r><w:t>Второй</w:t></w:r></w:p>",
+        );
+        let mut model = parse_document_xml(xml.as_bytes()).unwrap();
+        let at = |paragraph, offset| DocPosition { paragraph, offset };
+        assert_eq!(model.range_text(at(0, 3), at(2, 2)), "вый\n\nВт");
+        assert_eq!(model.replace_range(at(0, 3), at(2, 2), "Ё"), at(0, 4));
+        assert_eq!(model.paragraphs.len(), 1);
+        assert_eq!(model.paragraphs[0].text(), "ПерЁорой");
+        let (start, end) = whole(&model);
+        assert_eq!(model.replace_range(start, end, ""), at(0, 0));
+        assert_eq!(model.end(), at(0, 0));
+    }
+
+    fn at(paragraph: usize, offset: usize) -> DocPosition {
+        DocPosition { paragraph, offset }
+    }
+
+    fn texts(model: &DocumentModel) -> Vec<String> {
+        model
+            .reading_order()
+            .into_iter()
+            .map(|index| model.paragraphs[index].text())
+            .collect()
+    }
+
+    /// Save, reopen and return the written document.xml.
+    fn saved_xml(package: &mut DocxPackage) -> String {
+        let path = package.source_path().to_path_buf();
+        package.save(&path).unwrap();
+        let reopened = DocxPackage::open(&path).unwrap();
+        assert!(reopened.model.same_content(&package.model));
+        String::from_utf8(reopened.original_document_xml).unwrap()
+    }
+
+    #[test]
+    fn enter_makes_a_paragraph_with_the_same_properties() {
+        let (_folder, mut package) = package_with(
+            r#"<w:p w14:paraId="1" w:rsidR="2"><w:pPr><w:pageBreakBefore/><w:jc w:val="both"/></w:pPr><w:hyperlink w:anchor="a"><w:r><w:rPr><w:b/></w:rPr><w:t>Один два</w:t></w:r></w:hyperlink><w:r><w:t>!</w:t></w:r></w:p><w:p><w:r><w:t>Конец</w:t></w:r></w:p>"#,
+            &[],
+        );
+        assert_eq!(package.model.split_paragraph(at(0, 4)), at(1, 0));
+        assert_eq!(texts(&package.model), ["Один", " два!", "Конец"]);
+        let tail = &package.model.paragraphs[1];
+        assert_eq!(tail.alignment, ParagraphAlignment::Justify);
+        assert!(!tail.layout.page_break_before);
+        let keys: HashSet<_> = package.model.paragraphs.iter().map(|p| p.key).collect();
+        assert_eq!(keys.len(), 3);
+        let xml = saved_xml(&mut package);
+        assert!(
+            xml.contains(concat!(
+                r#"<w:t>Один</w:t></w:r></w:hyperlink></w:p>"#,
+                r#"<w:p w:rsidR="2"><w:pPr><w:jc w:val="both"/></w:pPr>"#,
+                r#"<w:hyperlink w:anchor="a"><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve"> два</w:t></w:r></w:hyperlink>"#,
+                r#"<w:r><w:t>!</w:t></w:r></w:p>"#
+            )),
+            "{xml}"
+        );
+        assert_eq!(xml.matches("w14:paraId").count(), 1);
+        // At the start, at the end, and repeatedly.
+        package.model.split_paragraph(at(0, 0));
+        let end = package.model.end();
+        let end = package.model.split_paragraph(end);
+        assert_eq!(package.model.split_paragraph(end), at(5, 0));
+        assert_eq!(
+            texts(&package.model),
+            ["", "Один", " два!", "Конец", "", ""]
+        );
+        saved_xml(&mut package);
+    }
+
+    #[test]
+    fn joining_restores_the_original_document() {
+        let source = r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Один</w:t></w:r></w:p><w:bookmarkStart w:id="0" w:name="x"/><w:p/><w:p><w:pPr><w:jc w:val="end"/></w:pPr><w:r><w:t>Два</w:t></w:r></w:p>"#;
+        let (_folder, mut package) = package_with(source, &[]);
+        let original = package.model.clone();
+        // The empty line disappears and the text keeps its own alignment.
+        assert_eq!(package.model.join_paragraphs(1, 2), Some(at(1, 0)));
+        assert_eq!(texts(&package.model), ["Один", "Два"]);
+        assert_eq!(
+            package.model.paragraphs[1].alignment,
+            ParagraphAlignment::Right
+        );
+        saved_xml(&mut package);
+        assert_eq!(package.model.join_paragraphs(0, 1), Some(at(0, 4)));
+        assert_eq!(
+            package.model.paragraphs[0].alignment,
+            ParagraphAlignment::Center
+        );
+        let xml = saved_xml(&mut package);
+        assert_eq!(xml.matches("</w:p>").count(), 1, "{xml}");
+        assert!(xml.contains("w:bookmarkStart"));
+        // Undo after saving brings every paragraph back.
+        package.model = original;
+        let xml = saved_xml(&mut package);
+        assert!(xml.contains(source), "{xml}");
+        // Splitting and joining at the same place changes nothing in the file.
+        let caret = package.model.split_paragraph(at(0, 2));
+        assert_eq!(
+            package.model.join_paragraphs(0, caret.paragraph),
+            Some(at(0, 2))
+        );
+        assert!(saved_xml(&mut package).contains(source));
+    }
+
+    #[test]
+    fn empty_paragraphs_accept_text_with_the_look_of_their_mark() {
+        let (_folder, mut package) = package_with(
+            r#"<w:p><w:pPr><w:rPr><w:b/><w:sz w:val="40"/></w:rPr></w:pPr></w:p><w:p/><w:p><w:r><w:drawing/></w:r></w:p>"#,
+            &[],
+        );
+        let caret = package
+            .model
+            .insert_paragraphs(at(0, 0), at(0, 0), "Первая\r\nВторая");
+        assert_eq!(caret, at(1, 6));
+        package.model.replace_range(at(2, 0), at(2, 0), "Третья");
+        package.model.replace_range(at(3, 0), at(3, 0), "Рисунок");
+        assert_eq!(
+            texts(&package.model),
+            ["Первая", "Вторая", "Третья", "Рисунок"]
+        );
+        let first = &package.model.paragraphs[1].fragments[0];
+        assert_eq!(
+            (first.size_half_points(), first.format.bold),
+            (Some(40), true)
+        );
+        let xml = saved_xml(&mut package);
+        assert_eq!(
+            xml.matches(r#"<w:r><w:rPr><w:b/><w:sz w:val="40"/></w:rPr><w:t>"#)
+                .count(),
+            2,
+            "{xml}"
+        );
+        // Typed text can be formatted, split and joined like any other.
+        let bold = FormatChange {
+            bold: Some(false),
+            italic: Some(true),
+            ..Default::default()
+        };
+        assert!(package.model.format_range(at(0, 1), at(1, 3), bold));
+        package.model.join_paragraphs(0, 1).unwrap();
+        package.model.split_paragraph(at(0, 8));
+        assert_eq!(texts(&package.model)[..2], ["ПерваяВт", "орая"]);
+        saved_xml(&mut package);
+    }
+
+    #[test]
+    fn section_ends_and_tables_are_not_joined() {
+        let (_folder, mut package) = package_with(
+            r#"<w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>Раздел</w:t></w:r></w:p><w:p><w:r><w:t>А</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Б</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>В</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>Г</w:t></w:r></w:p><w:sdt><w:sdtContent><w:p><w:r><w:t>Д</w:t></w:r></w:p></w:sdtContent></w:sdt>"#,
+            &[],
+        );
+        let before = package.model.clone();
+        for (first, second) in [(0, 1), (1, 2), (2, 3), (3, 4), (1, 4), (4, 5)] {
+            assert_eq!(package.model.join_paragraphs(first, second), None);
+        }
+        assert_eq!(package.model, before);
+        // A section keeps its border: Enter gives a line break there.
+        package.model.split_paragraph(at(0, 3));
+        assert_eq!(package.model.paragraphs[0].text(), "Раз\nдел");
+        package.model.split_paragraph(at(2, 1));
+        let DocumentBlock::Table { rows, .. } = &package.model.blocks[2] else {
+            panic!("table expected");
+        };
+        assert_eq!(rows[0].cells, [vec![2, 3], vec![4]]);
+        let xml = saved_xml(&mut package);
+        assert_eq!(xml.matches("<w:sectPr/>").count(), 1);
+        // Deleting everything keeps the table and the section.
+        let end = package.model.end();
+        package.model.replace_range(at(0, 0), end, "");
+        assert!(texts(&package.model).iter().all(String::is_empty));
+        saved_xml(&mut package);
+    }
+
+    #[test]
+    fn images_and_page_breaks_stay_between_the_same_words() {
+        let (_folder, mut package) = package_with(
+            r#"<w:p><w:r><w:t>До</w:t><w:drawing/><w:t>после</w:t></w:r></w:p><w:p><w:r><w:t>А</w:t><w:br w:type="page"/><w:t>Б</w:t></w:r></w:p>"#,
+            &[],
+        );
+        let image = package.model.drawings[0];
+        let located = |package: &DocxPackage| package.model.locate(image).unwrap();
+        package.model.split_paragraph(at(0, 1));
+        assert_eq!(located(&package), 1);
+        package.model.split_paragraph(at(0, 0));
+        assert_eq!(located(&package), 2);
+        let breaks: Vec<_> = package
+            .model
+            .paragraphs
+            .iter()
+            .map(|p| p.page_break_after)
+            .collect();
+        assert_eq!(breaks, [false, false, false, true]);
+        package.model.split_paragraph(at(3, 1));
+        assert!(package.model.paragraphs[3].page_break_after);
+        package.model.join_paragraphs(3, 4).unwrap();
+        package.model.join_paragraphs(2, 3).unwrap();
+        assert!(package.model.paragraphs[2].page_break_after);
+        let xml = saved_xml(&mut package);
+        let order: Vec<_> = ["<w:drawing/>", "после", "А", r#"w:type="page""#, "Б"]
+            .iter()
+            .map(|part| xml.find(part).unwrap())
+            .collect();
+        assert!(order.is_sorted(), "{xml}");
+    }
+
+    #[test]
+    fn automatic_numbers_follow_new_and_removed_paragraphs() {
+        let numbering = br#"<w:numbering><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1)"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#;
+        let item = |text: &str| {
+            format!(
+                r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+            )
+        };
+        let (_folder, mut package) = package_with(
+            &(item("Один") + &item("Два")),
+            &[("word/numbering.xml", numbering)],
+        );
+        let labels = |package: &DocxPackage| -> Vec<String> {
+            let paragraphs = package.model.paragraphs.iter();
+            paragraphs
+                .map(|p| p.layout.label.clone().unwrap())
+                .collect()
+        };
+        package.model.split_paragraph(at(0, 4));
+        assert_eq!(labels(&package), ["1)", "2)", "3)"]);
+        saved_xml(&mut package);
+        package.model.join_paragraphs(0, 1).unwrap();
+        assert_eq!(labels(&package), ["1)", "2)"]);
+        // The numbering also reaches the window process.
+        let json = serde_json::to_vec(&package.model).unwrap();
+        let mut copy: DocumentModel = serde_json::from_slice(&json).unwrap();
+        assert_eq!(copy, package.model);
+        copy.split_paragraph(at(0, 1));
+        assert_eq!(copy.paragraphs[2].layout.label.as_deref(), Some("3)"));
+    }
+
+    /// Thousands of random edits: after each batch the file must reopen with
+    /// exactly the text and formatting of the editor.
+    #[test]
+    fn random_edits_always_save_what_the_editor_shows() {
+        let inner = "<w:txbxContent><w:p><w:r><w:t>Надпись</w:t></w:r></w:p><w:p/></w:txbxContent>";
+        let source = body(&format!(
+            r#"<w:p><w:pPr><w:rPr><w:i/></w:rPr></w:pPr></w:p><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/><w:rPrChange><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>Один</w:t><w:tab/><w:t>два</w:t><w:t>три</w:t></w:r><w:hyperlink><w:r><w:t>ссылка</w:t></w:r></w:hyperlink></w:p><w:bookmarkEnd w:id="1"/><w:p/><w:p><w:r><w:br/><w:t>с переноса</w:t><w:drawing/><w:br w:type="page"/><w:t>хвост</w:t></w:r></w:p><w:p><w:r><w:t>Рамка</w:t><mc:AlternateContent><mc:Choice>{inner}</mc:Choice><mc:Fallback>{inner}</mc:Fallback></mc:AlternateContent><w:t>после</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Ячейка</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/></w:tc><w:tc><w:p><w:r><w:t>Вторая</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:pPr><w:sectPr/></w:pPr></w:p><w:p><w:r><w:t>Конец</w:t></w:r></w:p>"#
+        ));
+        let original = parse_document_xml(source.as_bytes()).unwrap();
+        let same = rewrite_document_xml(source.as_bytes(), &original, &original).unwrap();
+        assert_eq!(String::from_utf8(same).unwrap(), source);
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % limit.max(1) as u64) as usize
+        };
+        for round in 0..2_000 {
+            let mut model = original.clone();
+            let mut history = Vec::new();
+            for _ in 0..1 + round % 12 {
+                let mut pick = |model: &DocumentModel| {
+                    let paragraph = random(model.paragraphs.len());
+                    at(
+                        paragraph,
+                        random(model.paragraphs[paragraph].len_chars() + 1),
+                    )
+                };
+                let (a, b) = (pick(&model), pick(&model));
+                let (start, end) = (a.min(b), a.max(b));
+                let action = random(8);
+                history.push((action, start, end));
+                match action {
+                    0..=2 => {
+                        model.split_paragraph(a);
+                    }
+                    3 | 4 => {
+                        if let Some(next) = model.neighbour(a.paragraph, true) {
+                            model.join_paragraphs(a.paragraph, next);
+                        }
+                    }
+                    5 => {
+                        model.insert_paragraphs(a, a, "Ж\n\nя\t<&>");
+                    }
+                    6 if random(4) == 0 => {
+                        model.replace_range(start, end, "Q");
+                    }
+                    _ => {
+                        let change = FormatChange {
+                            size: (random(2) == 0).then_some(30),
+                            bold: Some(random(2) == 0),
+                            ..Default::default()
+                        };
+                        model.format_range(start, end, change);
+                    }
+                }
+            }
+            let xml = rewrite_document_xml(source.as_bytes(), &model, &original)
+                .unwrap_or_else(|error| panic!("round {round}: {error} {history:?}"));
+            let reopened = parse_document_xml(&xml)
+                .unwrap_or_else(|error| panic!("round {round}: {error} {history:?}"));
+            assert!(
+                reopened.same_content(&model),
+                "round {round}: {history:?}\n{:?}\n{:?}\n{}",
+                texts(&model),
+                texts(&reopened),
+                String::from_utf8_lossy(&xml)
+            );
+            let xml = String::from_utf8(xml).unwrap();
+            for kept in [
+                "<w:drawing/>",
+                "<w:bookmarkEnd",
+                "<w:sectPr/>",
+                "<mc:Choice>",
+            ] {
+                assert_eq!(xml.matches(kept).count(), 1, "round {round}: {kept}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_paragraph_leaves_notes_fields_and_links_behind() {
+        let note = r#"<w:r><w:footnoteReference w:id="2"/></w:r>"#;
+        let field = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:t>дата</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+        let (_folder, mut package) = package_with(
+            &format!(
+                r#"<w:p><w:r><w:rPr><w:rStyle w:val="S"/><w:b/></w:rPr><w:t>Текст.</w:t></w:r>{note}</w:p><w:p>{field}</w:p><w:p><w:fldSimple w:instr="DATE"><w:r><w:t>поле</w:t></w:r></w:fldSimple></w:p><w:p><w:hyperlink w:anchor="a"><w:r><w:t>ссылка</w:t></w:r></w:hyperlink><w:r><w:t xml:space="preserve"> после</w:t></w:r></w:p>"#
+            ),
+            &[],
+        );
+        for index in [3, 2, 1, 0] {
+            let length = if index == 3 {
+                6
+            } else {
+                package.model.paragraphs[index].len_chars()
+            };
+            let caret = package.model.split_paragraph(at(index, length));
+            package.model.replace_range(caret, caret, "Новый");
+        }
+        let xml = saved_xml(&mut package);
+        // The new text looks like the text before it.
+        assert!(xml.contains(&format!(r#"{note}</w:p><w:p><w:r><w:rPr><w:rStyle w:val="S"/><w:b/></w:rPr><w:t>Новый</w:t></w:r></w:p>"#)), "{xml}");
+        assert!(
+            xml.contains(&format!(
+                "{field}</w:p><w:p><w:r><w:t>Новый</w:t></w:r></w:p>"
+            )),
+            "{xml}"
+        );
+        assert_eq!(xml.matches("fldSimple w:instr").count(), 1, "{xml}");
+        assert_eq!(xml.matches("<w:hyperlink").count(), 1, "{xml}");
+        assert!(xml.contains("Новый после"), "{xml}");
+        // Joining puts it behind the note, where it was read.
+        package.model.join_paragraphs(0, 1).unwrap();
+        let xml = saved_xml(&mut package);
+        assert!(xml.find("footnoteReference").unwrap() < xml.find("Новый").unwrap());
+    }
+
+    #[test]
+    fn text_typed_below_an_image_stays_below_it_after_joining() {
+        let (_folder, mut package) = package_with(
+            "<w:p><w:r><w:drawing/></w:r></w:p><w:p/><w:p><w:r><w:t>А</w:t></w:r><w:r><w:drawing/></w:r></w:p><w:p/>",
+            &[],
+        );
+        package.model.replace_range(at(3, 0), at(3, 0), "вторая");
+        package.model.replace_range(at(1, 0), at(1, 0), "первая");
+        package.model.join_paragraphs(2, 3).unwrap();
+        package.model.join_paragraphs(0, 1).unwrap();
+        let xml = saved_xml(&mut package);
+        let order: Vec<_> = xml
+            .match_indices("<w:drawing/>")
+            .map(|(at, _)| at)
+            .collect();
+        assert!(order[0] < xml.find("первая").unwrap(), "{xml}");
+        assert!(order[1] < xml.find("вторая").unwrap(), "{xml}");
+    }
+
+    #[test]
+    fn tracked_marks_and_phonetic_guides_stay_valid() {
+        let revision = r#"<w:ins w:id="1" w:author="x"/>"#;
+        let ruby = r#"<w:ruby><w:rubyPr/><w:rt><w:r><w:t>あ</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby>"#;
+        let (_folder, mut package) = package_with(
+            &format!(
+                r#"<w:p><w:pPr><w:rPr>{revision}<w:b/></w:rPr></w:pPr></w:p><w:p><w:r>{ruby}</w:r></w:p>"#
+            ),
+            &[],
+        );
+        let caret = package
+            .model
+            .insert_paragraphs(at(0, 0), at(0, 0), "раз\nдва");
+        assert_eq!(caret, at(1, 3));
+        package.model.split_paragraph(at(2, 2));
+        assert_eq!(package.model.paragraphs.len(), 3, "a guide is not divided");
+        // Nor after it was joined to plain text.
+        let mut joined = package.model.clone();
+        joined.join_paragraphs(1, 2).unwrap();
+        let end = joined.paragraphs[1].len_chars();
+        joined.split_paragraph(at(1, end - 1));
+        assert_eq!(joined.paragraphs.len(), 2);
+        let xml = saved_xml(&mut package);
+        assert_eq!(xml.matches("<w:ins ").count(), 1, "{xml}");
+        assert_eq!(
+            xml.matches("<w:r><w:rPr><w:b/></w:rPr><w:t>").count(),
+            2,
+            "{xml}"
+        );
+        assert_eq!(xml.matches("<w:ruby>").count(), 1);
+    }
+
+    #[test]
+    fn new_character_properties_take_their_place_in_the_schema() {
+        let (_folder, mut package) = package_with(
+            r#"<w:p><w:r><w:rPr><w:rStyle w:val="S"/><w:i/><w:color w:val="FF0000"/><w:shd w:val="clear"><w:x/></w:shd><w:lang w:val="ru-RU"/><w:rPrChange><w:rPr><w:b/></w:rPr></w:rPrChange></w:rPr><w:t>Текст</w:t></w:r></w:p>"#,
+            &[],
+        );
+        let format = RunFormat {
+            bold: true,
+            italic: true,
+            underline: true,
+            ..Default::default()
+        };
+        let fragment = &mut package.model.paragraphs[0].fragments[0];
+        fragment.format = format;
+        fragment.font_size_half_points = Some(30);
+        let xml = saved_xml(&mut package);
+        let expected = r#"<w:rStyle w:val="S"/><w:b/><w:i/><w:color w:val="FF0000"/><w:sz w:val="30"/><w:u w:val="single"/><w:shd w:val="clear"><w:x/></w:shd><w:lang w:val="ru-RU"/><w:rPrChange>"#;
+        assert!(xml.contains(expected), "{xml}");
     }
 }

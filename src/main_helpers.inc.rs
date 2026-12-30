@@ -39,6 +39,264 @@ fn spawn_blank_text_window() -> Result<(), String> {
 /// Command-line flag that opens a window with an empty text document.
 const BLANK_TEXT_FLAG: &str = "--blank-text";
 
+/// Undo history limit: old steps go first.
+const MAX_UNDO_STEPS: usize = 100;
+
+fn push_bounded<T>(history: &mut Vec<T>, step: T) {
+    if history.len() >= MAX_UNDO_STEPS {
+        history.remove(0);
+    }
+    history.push(step);
+}
+
+/// Position of a single letter or digit added by the edit. Anything else,
+/// including a space, starts a new undo step.
+fn typed_character(before: &str, after: &str) -> Option<usize> {
+    if after.len() <= before.len() || after.len() - before.len() > 4 {
+        return None;
+    }
+    let prefix = before
+        .bytes()
+        .zip(after.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    // Equal bytes may end inside a character.
+    let prefix = (0..=prefix).rev().find(|at| after.is_char_boundary(*at))?;
+    let added = after.len() - before.len();
+    let inserted = after.get(prefix..prefix + added)?;
+    let mut characters = inserted.chars();
+    let single = characters.next().filter(|c| c.is_alphanumeric())?;
+    (characters.next().is_none()
+        && single.len_utf8() == added
+        && before.get(prefix..) == after.get(prefix + added..))
+    .then(|| after[..prefix].chars().count())
+}
+
+fn typed_letter(before: &DocumentModel, after: &DocumentModel) -> Option<DocPosition> {
+    if before.paragraphs.len() != after.paragraphs.len() {
+        return None;
+    }
+    let mut changed = before
+        .paragraphs
+        .iter()
+        .zip(&after.paragraphs)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b);
+    let (paragraph, (a, b)) = changed.next()?;
+    if changed.next().is_some() {
+        return None;
+    }
+    typed_character(&a.text(), &b.text()).map(|offset| DocPosition { paragraph, offset })
+}
+
+/// Next or previous caret position, crossing paragraph ends.
+fn step_position(model: &DocumentModel, at: DocPosition, forward: bool) -> DocPosition {
+    let length = |paragraph: usize| {
+        model
+            .paragraphs
+            .get(paragraph)
+            .map_or(0, liteoffice::docx::Paragraph::len_chars)
+    };
+    let DocPosition { paragraph, offset } = at;
+    if forward && offset < length(paragraph) {
+        DocPosition {
+            paragraph,
+            offset: offset + 1,
+        }
+    } else if forward && paragraph + 1 < model.paragraphs.len() {
+        DocPosition {
+            paragraph: paragraph + 1,
+            offset: 0,
+        }
+    } else if !forward && offset > 0 {
+        DocPosition {
+            paragraph,
+            offset: offset.min(length(paragraph)).saturating_sub(1),
+        }
+    } else if !forward && paragraph > 0 {
+        DocPosition {
+            paragraph: paragraph - 1,
+            offset: length(paragraph - 1),
+        }
+    } else {
+        at
+    }
+}
+
+fn is_editing_event(event: &egui::Event) -> bool {
+    match event {
+        egui::Event::Copy
+        | egui::Event::Cut
+        | egui::Event::Paste(_)
+        | egui::Event::Text(_) => true,
+        egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } => {
+            !modifiers.alt
+                && matches!(
+                    key,
+                    egui::Key::Enter
+                        | egui::Key::Backspace
+                        | egui::Key::Delete
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight
+                        | egui::Key::ArrowUp
+                        | egui::Key::ArrowDown
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Whether an event creates or removes a paragraph border.
+fn crosses_paragraph(
+    event: &egui::Event,
+    model: &DocumentModel,
+    selection: &DocxSelection,
+) -> bool {
+    match event {
+        egui::Event::Paste(text) => text.contains(['\n', '\r']),
+        egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } if !modifiers.alt => match key {
+            egui::Key::Enter => !modifiers.command,
+            egui::Key::Backspace => selection.is_empty() && selection.head.offset == 0,
+            egui::Key::Delete => {
+                let length = model.paragraphs[selection.head.paragraph].len_chars();
+                selection.is_empty() && selection.head.offset >= length
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Apply one keyboard or clipboard event to the document.
+fn edit_docx(
+    model: &mut DocumentModel,
+    selection: DocxSelection,
+    event: &egui::Event,
+    copied: &mut Option<String>,
+) -> DocxSelection {
+    let (start, end) = selection.range();
+    let head = selection.head;
+    let caret = DocxSelection::caret;
+    let extend = |head| DocxSelection {
+        head,
+        spans: true,
+        ..selection
+    };
+    let vertical = |model: &DocumentModel, forward: bool| {
+        let order = model.reading_order();
+        let at = order.iter().position(|index| *index == head.paragraph);
+        let next = at.and_then(|at| {
+            if forward {
+                order.get(at + 1)
+            } else {
+                order[..at].last()
+            }
+        });
+        DocPosition {
+            paragraph: next.copied().unwrap_or(head.paragraph),
+            ..head
+        }
+    };
+    match event {
+        egui::Event::Copy | egui::Event::Cut if !selection.is_empty() => {
+            *copied = Some(model.range_text(start, end));
+            if matches!(event, egui::Event::Cut) {
+                return caret(model.replace_range(start, end, ""));
+            }
+        }
+        egui::Event::Text(text) if !matches!(text.as_str(), "\n" | "\r") => {
+            return caret(model.replace_range(start, end, text));
+        }
+        egui::Event::Paste(text) => return caret(model.insert_paragraphs(start, end, text)),
+        egui::Event::Key { key, modifiers, .. } => match key {
+            egui::Key::Enter if modifiers.shift => {
+                return caret(model.replace_range(start, end, "\n"));
+            }
+            egui::Key::Enter => return caret(start_paragraph(model, start, end)),
+            egui::Key::Backspace | egui::Key::Delete if !selection.is_empty() => {
+                return caret(model.replace_range(start, end, ""));
+            }
+            egui::Key::Backspace if head.offset == 0 => {
+                let joint = model
+                    .neighbour(head.paragraph, false)
+                    .and_then(|previous| model.join_paragraphs(previous, head.paragraph));
+                return caret(joint.unwrap_or(head));
+            }
+            egui::Key::Delete if head.offset >= model.paragraphs[head.paragraph].len_chars() => {
+                let joint = model
+                    .neighbour(head.paragraph, true)
+                    .and_then(|next| model.join_paragraphs(head.paragraph, next));
+                return caret(joint.unwrap_or(head));
+            }
+            egui::Key::Backspace => {
+                let previous = step_position(model, head, false);
+                return caret(model.replace_range(previous, head, ""));
+            }
+            egui::Key::Delete => {
+                let next = step_position(model, head, true);
+                return caret(model.replace_range(head, next, ""));
+            }
+            egui::Key::ArrowLeft if modifiers.shift => {
+                return extend(step_position(model, head, false));
+            }
+            egui::Key::ArrowRight if modifiers.shift => {
+                return extend(step_position(model, head, true));
+            }
+            egui::Key::ArrowUp if modifiers.shift => return extend(vertical(model, false)),
+            egui::Key::ArrowDown if modifiers.shift => return extend(vertical(model, true)),
+            egui::Key::ArrowLeft | egui::Key::ArrowUp => return caret(start),
+            egui::Key::ArrowRight | egui::Key::ArrowDown => return caret(end),
+            _ => {}
+        },
+        _ => {}
+    }
+    selection
+}
+
+/// Enter: a new paragraph. In a typed list the next item gets its marker, and
+/// an item left empty ends the list instead.
+fn start_paragraph(model: &mut DocumentModel, start: DocPosition, end: DocPosition) -> DocPosition {
+    let at = model.replace_range(start, end, "");
+    let text = model.paragraphs[at.paragraph].text();
+    let marker = list_prefix(&text).filter(|(prefix, _)| at.offset >= prefix.chars().count());
+    let Some((prefix, is_number)) = marker else {
+        return model.split_paragraph(at);
+    };
+    let from = DocPosition { offset: 0, ..at };
+    if prefix.len() == text.len() {
+        return model.replace_range(from, at, "");
+    }
+    let next = if is_number {
+        let number: u64 = prefix.trim_end_matches(". ").parse().unwrap_or(0);
+        format!("{}. ", number.saturating_add(1))
+    } else {
+        prefix.to_owned()
+    };
+    let caret = model.split_paragraph(at);
+    model.replace_range(caret, caret, &next)
+}
+
+/// Typed list marker at the start of a paragraph, and whether it is a number.
+fn list_prefix(text: &str) -> Option<(&str, bool)> {
+    for marker in ["• ", "- "] {
+        if text.starts_with(marker) {
+            return Some((marker, false));
+        }
+    }
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0 && text[digits..].starts_with(". ")).then(|| (&text[..digits + 2], true))
+}
+
 const FRAGMENT_HEIGHT: f32 = 24.0;
 const FRAGMENT_MIN_WIDTH: f32 = 36.0;
 
@@ -183,7 +441,7 @@ fn render_legacy_doc(
     let (paper_width_mm, _) = page_settings.page_size_mm();
     let paper_width_px = paper_width_mm * 96.0 / 25.4 * zoom;
     let margin_px = page_settings.margin_mm * 96.0 / 25.4 * zoom;
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(egui::Color32::WHITE)
         .inner_margin(margin_px)
         .show(ui, |ui| {
@@ -192,12 +450,10 @@ fn render_legacy_doc(
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.label(egui::RichText::new(tr!("Просмотр DOC — размещение изображений (экспериментально)", "DOC preview — image placement (experimental)"))
                     .heading().color(egui::Color32::BLACK));
-                ui.label(egui::RichText::new(
-                    "Word 97–2003: text is recovered in CLX order. Raster-to-shape mapping is NOT recovered. \
-                     Word shape CP anchors are read when available, but images are NOT reliably matched to shapes. \
-                     All proposed placements are unverified; manual positions can be saved in a sidecar. \
-                     Original Word layout is not reproduced. Page separators below are height estimates, not print-exact breaks."
-                ).color(egui::Color32::DARK_GRAY));
+                ui.label(egui::RichText::new(tr!(
+                    "Word 97–2003: показан восстановленный текст, исходная вёрстка не воспроизводится. Места изображений предположительные, их можно поправить и сохранить отдельно. Границы страниц примерные.",
+                    "Word 97–2003: recovered text is shown, the original layout is not reproduced. Image positions are a guess; you can correct and save them separately. Page boundaries are approximate."
+                )).color(egui::Color32::DARK_GRAY));
                 if !textures.is_empty() {
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
@@ -243,7 +499,7 @@ fn render_legacy_doc(
                         for i in 0..textures.len() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(tfm!("Изображение {}", "Image {}", i + 1));
-                                egui::ComboBox::from_id_source(("doc-image-anchor", i))
+                                egui::ComboBox::from_id_salt(("doc-image-anchor", i))
                                     .selected_text(match image_anchors[i] {
                                         Some(index) => tfm!("После абзаца {}", "After paragraph {}", index + 1),
                                         None => tr!("Только галерея", "Gallery only").to_owned(),
@@ -298,7 +554,7 @@ fn render_legacy_doc(
                                             .filter(|link| link.paragraph_index == *paragraph_index).collect();
                                         let matched = !search::ranges(paragraph, options.query, 1).is_empty();
                                         let active = options.current_hit.is_some_and(|hit| hit.target == SearchTarget::DocParagraph(*paragraph_index));
-                                        let response = egui::Frame::none().fill(if active {
+                                        let response = egui::Frame::NONE.fill(if active {
                                             ui_theme::search_active()
                                         } else if matched {
                                             ui_theme::search_hit()
@@ -428,27 +684,40 @@ fn spreadsheet_print_blocks(
 }
 
 fn install_windows_fonts(ctx: &egui::Context) {
-    let root = std::path::Path::new(r"C:\Windows\Fonts");
+    let root = system_fonts();
     let mut defs = egui::FontDefinitions::default();
-    let candidates = [
+    let load = |defs: &mut egui::FontDefinitions, name: &str, filename: &str| {
+        let loaded = std::fs::read(root.join(filename)).is_ok_and(|bytes| {
+            defs.font_data
+                .insert(name.into(), egui::FontData::from_owned(bytes).into());
+            true
+        });
+        loaded.then(|| name.to_owned())
+    };
+    // Symbol fonts supply arrows, bullets and emoji missing from the others.
+    let interface: Vec<String> = [
         ("Segoe UI", "segoeui.ttf"),
         ("Arial", "arial.ttf"),
+        ("Tahoma", "tahoma.ttf"),
         ("Segoe UI Symbol", "seguisym.ttf"),
+    ]
+    .into_iter()
+    .filter_map(|(name, filename)| load(&mut defs, name, filename))
+    .collect();
+    let monospace = [("Consolas", "consola.ttf"), ("Courier New", "cour.ttf")]
+        .into_iter()
+        .find_map(|(name, filename)| load(&mut defs, name, filename));
+    // Windows builds carry no fonts of their own, so every family lists all
+    // that was found; on other systems the bundled ones follow.
+    let families = [
+        (egui::FontFamily::Proportional, interface.clone()),
+        (
+            egui::FontFamily::Monospace,
+            monospace.into_iter().chain(interface).collect(),
+        ),
     ];
-    let mut installed = Vec::new();
-    for (name, filename) in candidates {
-        if let Ok(bytes) = std::fs::read(root.join(filename)) {
-            defs.font_data
-                .insert(name.into(), egui::FontData::from_owned(bytes));
-            installed.push(name.to_string());
-        }
-    }
-    if !installed.is_empty() {
-        if let Some(family) = defs.families.get_mut(&egui::FontFamily::Proportional) {
-            for name in installed.iter().rev() {
-                family.insert(0, name.clone());
-            }
-        }
+    for (family, names) in families {
+        defs.families.entry(family).or_default().splice(0..0, names);
     }
     // The compact shell uses a semibold face for headings and labels. Keep the
     // regular proportional stack as fallback so missing font files never leave
@@ -462,7 +731,7 @@ fn install_windows_fonts(ctx: &egui::Context) {
     if let Ok(bytes) = std::fs::read(root.join("seguisb.ttf")) {
         defs.font_data.insert(
             "Segoe UI Semibold".into(),
-            egui::FontData::from_owned(bytes),
+            egui::FontData::from_owned(bytes).into(),
         );
         semibold.push("Segoe UI Semibold".to_string());
     }
@@ -516,1152 +785,4 @@ fn app_icon() -> egui::IconData {
         width: SIZE,
         height: SIZE,
     }
-}
-
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct IsolatedSpreadsheet {
-    model: liteoffice::xlsx::SpreadsheetModel,
-    sheets: Vec<liteoffice::xlsx::SpreadsheetModel>,
-    formats: Vec<(
-        liteoffice::workbook_edit::CellKey,
-        liteoffice::workbook_edit::CellFormat,
-    )>,
-    formulas: Vec<(liteoffice::workbook_edit::CellKey, String)>,
-}
-
-impl IsolatedSpreadsheet {
-    fn into_package(self) -> XlsxPackage {
-        XlsxPackage {
-            model: self.model,
-            sheets: self.sheets,
-            formats: self.formats.into_iter().collect(),
-            formulas: self.formulas.into_iter().collect(),
-        }
-    }
-}
-
-#[cfg(test)]
-fn parser_isolation_disabled() -> bool { true }
-#[cfg(not(test))]
-fn parser_isolation_disabled() -> bool { false }
-
-
-#[derive(serde::Serialize, serde::Deserialize)]
-enum RecoveryPayload {
-    Docx {
-        source: PathBuf,
-        model: liteoffice::docx::DocumentModel,
-        images: Vec<liteoffice::docx::DocxImage>,
-        fallback: bool,
-    },
-    Workbook {
-        sheets: Vec<liteoffice::xlsx::SpreadsheetModel>,
-        formats: Vec<(
-            liteoffice::workbook_edit::CellKey,
-            liteoffice::workbook_edit::CellFormat,
-        )>,
-        fallback: bool,
-    },
-    Text {
-        kind: liteoffice::text_document::TextKind,
-        text: String,
-        fallback: bool,
-    },
-}
-
-fn recovery_worker_mode() -> Option<i32> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if args.first().and_then(|value| value.to_str()) != Some("--recovery-restore-worker") {
-        return None;
-    }
-    if args.len() != 4 {
-        return Some(2);
-    }
-    let root = PathBuf::from(&args[1]);
-    let directory = PathBuf::from(&args[2]);
-    let output = PathBuf::from(&args[3]);
-    let result = (|| -> Result<(), String> {
-        let (sessions, _) = liteoffice::recovery::discover(&root).map_err(|error| error.to_string())?;
-        let session = sessions
-            .into_iter()
-            .find(|session| session.directory() == directory)
-            .ok_or_else(|| "recovery session disappeared".to_owned())?;
-        let payload = if session.is_text() {
-            let (document, fallback) = session.restore_text().map_err(|error| error.to_string())?;
-            RecoveryPayload::Text {
-                kind: document.kind,
-                text: document.text,
-                fallback,
-            }
-        } else if session.is_workbook() {
-            let (sheets, formats, fallback) = session.restore_workbook().map_err(|error| error.to_string())?;
-            RecoveryPayload::Workbook {
-                sheets,
-                formats: formats.into_iter().collect(),
-                fallback,
-            }
-        } else {
-            let (package, fallback) = session.restore().map_err(|error| error.to_string())?;
-            RecoveryPayload::Docx {
-                source: package.source_path().to_path_buf(),
-                model: package.model,
-                images: package.images,
-                fallback,
-            }
-        };
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&output)
-            .map_err(|error| error.to_string())?;
-        serde_json::to_writer(&mut file, &payload).map_err(|error| error.to_string())?;
-        Ok(())
-    })();
-    Some(if result.is_ok() { 0 } else { 1 })
-}
-
-fn restore_recovery_isolated(
-    root: &Path,
-    directory: &Path,
-) -> Result<(RecoveryPayload, bool), String> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_nanos();
-    let output = std::env::temp_dir().join(format!(
-        "notoffice-recovery-restore-{}-{nonce}.json",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&output);
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut command = std::process::Command::new(executable);
-    command
-        .arg("--recovery-restore-worker")
-        .arg(root)
-        .arg(directory)
-        .arg(&output)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let _job = liteoffice::worker_job::Job::assign(&child);
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < std::time::Duration::from_secs(30) => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = std::fs::remove_file(&output);
-                return Err(format!("Recovery worker failed: {error}"));
-            }
-        }
-    };
-    let bytes = std::fs::read(&output).unwrap_or_default();
-    let _ = std::fs::remove_file(&output);
-    match status {
-        Some(status) if status.success() => {
-            let payload: RecoveryPayload = serde_json::from_slice(&bytes)
-                .map_err(|error| format!("Recovery worker returned invalid data: {error}"))?;
-            let fallback = match &payload {
-                RecoveryPayload::Docx { fallback, .. }
-                | RecoveryPayload::Workbook { fallback, .. }
-                | RecoveryPayload::Text { fallback, .. } => *fallback,
-            };
-            Ok((payload, fallback))
-        }
-        Some(_) => Err("Recovery worker process failed".into()),
-        None => Err("Recovery worker timed out".into()),
-    }
-}
-
-
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct IsolatedTextSave {
-    kind: liteoffice::text_document::TextKind,
-    text: String,
-    source: Option<PathBuf>,
-}
-
-
-#[derive(serde::Serialize, serde::Deserialize)]
-enum CleanCopyData {
-    Docx {
-        model: liteoffice::docx::DocumentModel,
-        images: Vec<liteoffice::docx::DocxImage>,
-    },
-    Workbook {
-        sheets: Vec<liteoffice::xlsx::SpreadsheetModel>,
-        formats: Vec<(
-            liteoffice::workbook_edit::CellKey,
-            liteoffice::workbook_edit::CellFormat,
-        )>,
-    },
-    Legacy {
-        legacy: liteoffice::doc::LegacyDocPackage,
-        anchors: Vec<Option<usize>>,
-        widths: Vec<f32>,
-    },
-}
-
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct IsolatedLegacyConvert {
-    legacy: liteoffice::doc::LegacyDocPackage,
-    anchors: Vec<Option<usize>>,
-    widths: Vec<f32>,
-}
-
-fn legacy_convert_worker_mode() -> Option<i32> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if args.first().and_then(|value| value.to_str()) != Some("--legacy-convert-worker") {
-        return None;
-    }
-    if args.len() != 5 {
-        return Some(2);
-    }
-    let source = PathBuf::from(&args[1]);
-    let destination = PathBuf::from(&args[2]);
-    let data_path = PathBuf::from(&args[3]);
-    let result_path = PathBuf::from(&args[4]);
-    let result = (|| -> Result<(), String> {
-        let data: IsolatedLegacyConvert = serde_json::from_slice(
-            &std::fs::read(&data_path).map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
-        let package = DocxPackage::from_legacy(
-            &source,
-            &data.legacy,
-            &data.anchors,
-            &data.widths,
-        )
-        .map_err(|error| error.to_string())?;
-        package
-            .save_as(&destination)
-            .map_err(|error| error.to_string())
-    })();
-    let message = match &result {
-        Ok(()) => "ok".to_owned(),
-        Err(error) => error.clone(),
-    };
-    let _ = std::fs::write(&result_path, message);
-    Some(if result.is_ok() { 0 } else { 1 })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn convert_legacy_isolated(
-    source: &Path,
-    destination: &Path,
-    legacy: &liteoffice::doc::LegacyDocPackage,
-    anchors: &[Option<usize>],
-    widths: &[f32],
-) -> Result<(), String> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_nanos();
-    let data_path = std::env::temp_dir().join(format!(
-        "notoffice-legacy-convert-{}-{nonce}.json",
-        std::process::id()
-    ));
-    let result_path = std::env::temp_dir().join(format!(
-        "notoffice-legacy-convert-result-{}-{nonce}.txt",
-        std::process::id()
-    ));
-    std::fs::write(
-        &data_path,
-        serde_json::to_vec(&IsolatedLegacyConvert {
-            legacy: legacy.clone(),
-            anchors: anchors.to_vec(),
-            widths: widths.to_vec(),
-        })
-        .map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut command = std::process::Command::new(executable);
-    command
-        .arg("--legacy-convert-worker")
-        .arg(source)
-        .arg(destination)
-        .arg(&data_path)
-        .arg(&result_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let _job = liteoffice::worker_job::Job::assign(&child);
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < std::time::Duration::from_secs(60) => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = std::fs::remove_file(&data_path);
-                let _ = std::fs::remove_file(&result_path);
-                return Err(format!("Legacy convert process failed: {error}"));
-            }
-        }
-    };
-    let message = std::fs::read_to_string(&result_path).unwrap_or_default();
-    let _ = std::fs::remove_file(&data_path);
-    let _ = std::fs::remove_file(&result_path);
-    match status {
-        Some(status) if status.success() => Ok(()),
-        Some(_) => Err(if message.is_empty() {
-            "Legacy convert process failed".into()
-        } else {
-            message
-        }),
-        None => Err("Legacy convert timed out".into()),
-    }
-}
-
-fn clean_copy_worker_mode() -> Option<i32> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if args.first().and_then(|value| value.to_str()) != Some("--clean-copy-worker") {
-        return None;
-    }
-    if args.len() != 5 {
-        return Some(2);
-    }
-    let source = PathBuf::from(&args[1]);
-    let destination = PathBuf::from(&args[2]);
-    let data_path = PathBuf::from(&args[3]);
-    let result_path = PathBuf::from(&args[4]);
-    let result = (|| -> Result<(), String> {
-        let data: CleanCopyData = serde_json::from_slice(
-            &std::fs::read(&data_path).map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
-        match data {
-            CleanCopyData::Docx { model, images } => {
-                liteoffice::clean_copy::clean_docx_parts(
-                    &source,
-                    &model,
-                    &images,
-                    &destination,
-                )
-                .map(|_| ())
-                .map_err(|error| error.to_string())
-            }
-            CleanCopyData::Workbook { sheets, formats } => {
-                let formats = formats.into_iter().collect::<std::collections::BTreeMap<_, _>>();
-                liteoffice::clean_copy::clean_workbook(&source, &sheets, &formats, &destination)
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
-            }
-            CleanCopyData::Legacy { legacy, anchors, widths } => {
-                let package = DocxPackage::from_legacy(&source, &legacy, &anchors, &widths)
-                    .map_err(|error| error.to_string())?;
-                liteoffice::clean_copy::clean_docx(&source, &package, &destination)
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
-            }
-        }
-    })();
-    let message = match &result {
-        Ok(()) => "ok".to_owned(),
-        Err(error) => error.clone(),
-    };
-    let _ = std::fs::write(&result_path, message);
-    Some(if result.is_ok() { 0 } else { 1 })
-}
-
-fn clean_copy_isolated(
-    source: &Path,
-    destination: &Path,
-    data: CleanCopyData,
-) -> Result<(), String> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_nanos();
-    let data_path = std::env::temp_dir().join(format!(
-        "notoffice-clean-copy-{}-{nonce}.json",
-        std::process::id()
-    ));
-    let result_path = std::env::temp_dir().join(format!(
-        "notoffice-clean-copy-result-{}-{nonce}.txt",
-        std::process::id()
-    ));
-    std::fs::write(
-        &data_path,
-        serde_json::to_vec(&data).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut command = std::process::Command::new(executable);
-    command
-        .arg("--clean-copy-worker")
-        .arg(source)
-        .arg(destination)
-        .arg(&data_path)
-        .arg(&result_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let _job = liteoffice::worker_job::Job::assign(&child);
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < std::time::Duration::from_secs(60) => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = std::fs::remove_file(&data_path);
-                let _ = std::fs::remove_file(&result_path);
-                return Err(format!("Clean-copy process failed: {error}"));
-            }
-        }
-    };
-    let message = std::fs::read_to_string(&result_path).unwrap_or_default();
-    let _ = std::fs::remove_file(&data_path);
-    let _ = std::fs::remove_file(&result_path);
-    match status {
-        Some(status) if status.success() => Ok(()),
-        Some(_) => Err(if message.is_empty() {
-            "Clean-copy process failed".into()
-        } else {
-            message
-        }),
-        None => Err("Clean-copy process timed out".into()),
-    }
-}
-
-fn text_save_worker_mode() -> Option<i32> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if args.first().and_then(|value| value.to_str()) != Some("--text-save-worker") {
-        return None;
-    }
-    if args.len() != 4 {
-        return Some(2);
-    }
-    let destination = PathBuf::from(&args[1]);
-    let data_path = PathBuf::from(&args[2]);
-    let result_path = PathBuf::from(&args[3]);
-    let result = (|| -> Result<(), String> {
-        let data: IsolatedTextSave = serde_json::from_slice(
-            &std::fs::read(&data_path).map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
-        let mut document = match data.source.as_deref() {
-            Some(source) => liteoffice::text_document::TextDocument::from_isolated(
-                data.kind,
-                data.text,
-                source,
-            )
-            .map_err(|error| error.to_string())?,
-            None => liteoffice::text_document::TextDocument::recovered_copy(
-                data.kind,
-                data.text,
-                None,
-            ),
-        };
-        document
-            .save(&destination)
-            .map_err(|error| error.to_string())
-    })();
-    let message = match &result {
-        Ok(()) => "ok".to_owned(),
-        Err(error) => error.clone(),
-    };
-    let _ = std::fs::write(&result_path, message);
-    Some(if result.is_ok() { 0 } else { 1 })
-}
-
-fn save_text_isolated(
-    path: &Path,
-    kind: liteoffice::text_document::TextKind,
-    text: &str,
-    source: Option<&Path>,
-) -> Result<(), String> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_nanos();
-    let data_path = std::env::temp_dir().join(format!(
-        "notoffice-text-save-{}-{nonce}.json",
-        std::process::id()
-    ));
-    let result_path = std::env::temp_dir().join(format!(
-        "notoffice-text-save-result-{}-{nonce}.txt",
-        std::process::id()
-    ));
-    std::fs::write(
-        &data_path,
-        serde_json::to_vec(&IsolatedTextSave {
-            kind,
-            text: text.to_owned(),
-            source: source.map(Path::to_path_buf),
-        })
-        .map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut command = std::process::Command::new(executable);
-    command
-        .arg("--text-save-worker")
-        .arg(path)
-        .arg(&data_path)
-        .arg(&result_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let _job = liteoffice::worker_job::Job::assign(&child);
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < std::time::Duration::from_secs(30) => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = std::fs::remove_file(&data_path);
-                let _ = std::fs::remove_file(&result_path);
-                return Err(format!("Text save process failed: {error}"));
-            }
-        }
-    };
-    let message = std::fs::read_to_string(&result_path).unwrap_or_default();
-    let _ = std::fs::remove_file(&data_path);
-    let _ = std::fs::remove_file(&result_path);
-    match status {
-        Some(status) if status.success() => Ok(()),
-        Some(_) => Err(if message.is_empty() {
-            "Text save process failed".into()
-        } else {
-            message
-        }),
-        None => Err("Text save timed out".into()),
-    }
-}
-
-fn open_text_isolated(path: &Path) -> Result<liteoffice::text_document::TextDocument, String> {
-    liteoffice::text_document::TextDocument::open(path).map_err(|error| error.to_string())
-}
-
-fn open_text_fallback_isolated(
-    path: &Path,
-) -> Result<liteoffice::text_document::TextDocument, String> {
-    liteoffice::text_document::TextDocument::open_as_text(path)
-        .map_err(|error| error.to_string())
-}
-
-fn xlsx_worker_mode() -> Option<i32> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if args.first().and_then(|value| value.to_str()) != Some("--xlsx-parse-worker") {
-        return None;
-    }
-    if args.len() != 3 { // flag + input + output
-        return Some(2);
-    }
-    let input = PathBuf::from(&args[1]);
-    let output = PathBuf::from(&args[2]);
-    let result = XlsxPackage::open(&input);
-    let write = (|| -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&output)?;
-        match result {
-            Ok(package) => {
-                let isolated = IsolatedSpreadsheet {
-                    model: package.model,
-                    sheets: package.sheets,
-                    formats: package.formats.into_iter().collect(),
-                    formulas: package.formulas.into_iter().collect(),
-                };
-                serde_json::to_writer(&mut file, &isolated)
-                    .map_err(|error| std::io::Error::other(error.to_string()))?;
-            }
-            Err(error) => {
-                use std::io::Write as _;
-                file.write_all(error.to_string().as_bytes())?;
-                return Err(std::io::Error::other(error.to_string()));
-            }
-        }
-        file.flush()?;
-        Ok(())
-    })();
-    Some(if write.is_ok() { 0 } else { 1 })
-}
-
-fn open_xlsx_isolated(path: &Path) -> Result<XlsxPackage, String> {
-    if parser_isolation_disabled() {
-        return XlsxPackage::open(path).map_err(|error| error.to_string());
-    }
-    let bytes = run_isolated_worker(path, "--xlsx-parse-worker", "xlsx")?;
-    let isolated: IsolatedSpreadsheet = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("XLSX parser returned invalid data: {error}"))?;
-    Ok(isolated.into_package())
-}
-
-fn xls_worker_mode() -> Option<i32> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if args.first().and_then(|value| value.to_str()) != Some("--xls-parse-worker") {
-        return None;
-    }
-    if args.len() != 3 {
-        return Some(2);
-    }
-    let input = PathBuf::from(&args[1]);
-    let output = PathBuf::from(&args[2]);
-    let result = XlsPackage::open(&input);
-    let write = (|| -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&output)?;
-        match result {
-            Ok(package) => {
-                let isolated = IsolatedSpreadsheet {
-                    model: package.model,
-                    sheets: package.sheets,
-                    formats: Vec::new(),
-                    formulas: Vec::new(),
-                };
-                serde_json::to_writer(&mut file, &isolated)
-                    .map_err(|error| std::io::Error::other(error.to_string()))?;
-            }
-            Err(error) => {
-                file.write_all(error.to_string().as_bytes())?;
-                return Err(std::io::Error::other(error.to_string()));
-            }
-        }
-        file.flush()?;
-        Ok(())
-    })();
-    Some(if write.is_ok() { 0 } else { 1 })
-}
-
-fn run_isolated_worker(path: &Path, flag: &str, label: &str) -> Result<Vec<u8>, String> {
-    if cfg!(test) {
-        return run_isolated_worker_direct(path, flag, label);
-    }
-    #[cfg(windows)]
-    {
-        let native_parser = matches!(
-            flag,
-            "--xlsx-parse-worker"
-                | "--docx-parse-worker"
-                | "--doc-parse-worker"
-                | "--xls-parse-worker"
-        );
-        if native_parser {
-            return liteoffice::worker_sandbox::run(path, flag);
-        }
-    }
-    let _ = label;
-    run_isolated_worker_direct(path, flag, label)
-}
-
-fn run_isolated_worker_direct(path: &Path, flag: &str, label: &str) -> Result<Vec<u8>, String> {
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_nanos();
-    let output = std::env::temp_dir().join(format!(
-        "notoffice-{}-{}-{nonce}.json",
-        label,
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&output);
-    let mut command = std::process::Command::new(executable);
-    command
-        .arg(flag)
-        .arg(path)
-        .arg(&output)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let _job = liteoffice::worker_job::Job::assign(&child);
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < std::time::Duration::from_secs(30) => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Err(error) => {
-                let _ = child.kill();
-                return Err(format!("{label} parser process failed: {error}"));
-            }
-        }
-    };
-    let bytes = std::fs::read(&output).unwrap_or_default();
-    let _ = std::fs::remove_file(&output);
-    match status {
-        Some(status) if status.success() => Ok(bytes),
-        Some(_) => Err(if bytes.is_empty() {
-            format!("{label} parser process failed")
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        }),
-        None => Err(format!("{label} parser timed out")),
-    }
-}
-
-fn open_xls_isolated(path: &Path) -> Result<XlsPackage, String> {
-    if parser_isolation_disabled() {
-        return XlsPackage::open(path).map_err(|error| error.to_string());
-    }
-    let bytes = run_isolated_worker(path, "--xls-parse-worker", "xls")?;
-    let isolated: IsolatedSpreadsheet = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("XLS parser returned invalid data: {error}"))?;
-    let package = isolated.into_package();
-    Ok(XlsPackage {
-        model: package.model,
-        sheets: package.sheets,
-    })
-}
-
-fn open_csv_isolated(path: &Path) -> Result<SpreadsheetModel, String> {
-    liteoffice::csv_import::open(path)
-}
-
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct IsolatedLegacyDoc {
-    package: liteoffice::doc::LegacyDocPackage,
-}
-
-fn doc_worker_mode() -> Option<i32> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if args.first().and_then(|value| value.to_str()) != Some("--doc-parse-worker") {
-        return None;
-    }
-    if args.len() != 3 {
-        return Some(2);
-    }
-    let input = PathBuf::from(&args[1]);
-    let output = PathBuf::from(&args[2]);
-    let result = LegacyDocPackage::open(&input);
-    let write = (|| -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&output)?;
-        match result {
-            Ok(package) => {
-                let isolated = IsolatedLegacyDoc { package };
-                serde_json::to_writer(&mut file, &isolated)
-                    .map_err(|error| std::io::Error::other(error.to_string()))?;
-            }
-            Err(error) => {
-                file.write_all(error.to_string().as_bytes())?;
-                return Err(std::io::Error::other(error.to_string()));
-            }
-        }
-        file.flush()?;
-        Ok(())
-    })();
-    Some(if write.is_ok() { 0 } else { 1 })
-}
-
-fn open_doc_isolated(path: &Path) -> Result<LegacyDocPackage, String> {
-    if parser_isolation_disabled() {
-        return LegacyDocPackage::open(path).map_err(|error| error.to_string());
-    }
-    let bytes = run_isolated_worker(path, "--doc-parse-worker", "doc")?;
-    let isolated: IsolatedLegacyDoc = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("DOC parser returned invalid data: {error}"))?;
-    Ok(isolated.package)
-}
-
-
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct IsolatedXlsxSave {
-    origin: PathBuf,
-    saved_path: Option<PathBuf>,
-    sheets: Vec<liteoffice::xlsx::SpreadsheetModel>,
-    formats: Vec<(
-        liteoffice::workbook_edit::CellKey,
-        liteoffice::workbook_edit::CellFormat,
-    )>,
-    formulas: Vec<(liteoffice::workbook_edit::CellKey, String)>,
-}
-
-fn xlsx_save_worker_mode() -> Option<i32> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if args.first().and_then(|value| value.to_str()) != Some("--xlsx-save-worker") {
-        return None;
-    }
-    if args.len() != 4 {
-        return Some(2);
-    }
-    let destination = PathBuf::from(&args[1]);
-    let data_path = PathBuf::from(&args[2]);
-    let result_path = PathBuf::from(&args[3]);
-    let result = (|| -> Result<(), String> {
-        let data: IsolatedXlsxSave = serde_json::from_slice(
-            &std::fs::read(&data_path).map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
-        let mut editor = liteoffice::workbook_edit::WorkbookEditor::new(
-            data.origin.clone(),
-            &data.sheets,
-        );
-        editor.formats = data.formats.into_iter().collect();
-        editor.formulas = data.formulas.into_iter().collect();
-        if let Some(saved_path) = data.saved_path.as_deref() {
-            editor
-                .mark_saved(saved_path, &data.sheets)
-                .map_err(|error| error.to_string())?;
-        }
-        editor
-            .save(&destination, &data.sheets)
-            .map_err(|error| error.to_string())
-    })();
-    let message = match &result {
-        Ok(()) => "ok".to_owned(),
-        Err(error) => error.clone(),
-    };
-    let _ = std::fs::write(&result_path, message);
-    Some(if result.is_ok() { 0 } else { 1 })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn save_xlsx_isolated(
-    origin: &Path,
-    saved_path: Option<&Path>,
-    destination: &Path,
-    sheets: &[SpreadsheetModel],
-    formats: &std::collections::BTreeMap<
-        liteoffice::workbook_edit::CellKey,
-        liteoffice::workbook_edit::CellFormat,
-    >,
-    formulas: &std::collections::BTreeMap<liteoffice::workbook_edit::CellKey, String>,
-) -> Result<(), String> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_nanos();
-    let data_path = std::env::temp_dir().join(format!(
-        "notoffice-xlsx-save-{}-{nonce}.json",
-        std::process::id()
-    ));
-    let result_path = std::env::temp_dir().join(format!(
-        "notoffice-xlsx-save-result-{}-{nonce}.txt",
-        std::process::id()
-    ));
-    let data = IsolatedXlsxSave {
-        origin: origin.to_path_buf(),
-        saved_path: saved_path.map(Path::to_path_buf),
-        sheets: sheets.to_vec(),
-        formats: formats.iter().map(|(key, value)| (*key, *value)).collect(),
-        formulas: formulas.iter().map(|(key, value)| (*key, value.clone())).collect(),
-    };
-    std::fs::write(
-        &data_path,
-        serde_json::to_vec(&data).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut command = std::process::Command::new(executable);
-    command
-        .arg("--xlsx-save-worker")
-        .arg(destination)
-        .arg(&data_path)
-        .arg(&result_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let _job = liteoffice::worker_job::Job::assign(&child);
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < std::time::Duration::from_secs(60) => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = std::fs::remove_file(&data_path);
-                let _ = std::fs::remove_file(&result_path);
-                return Err(format!("XLSX save process failed: {error}"));
-            }
-        }
-    };
-    let message = std::fs::read_to_string(&result_path).unwrap_or_default();
-    let _ = std::fs::remove_file(&data_path);
-    let _ = std::fs::remove_file(&result_path);
-    match status {
-        Some(status) if status.success() => Ok(()),
-        Some(_) => Err(if message.is_empty() {
-            "XLSX save process failed".into()
-        } else {
-            message
-        }),
-        None => Err("XLSX save timed out".into()),
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct DocxSaveData {
-    source: PathBuf,
-    model: liteoffice::docx::DocumentModel,
-    imported_legacy: bool,
-    package_path: PathBuf,
-    xml_path: PathBuf,
-}
-
-fn docx_save_worker_mode() -> Option<i32> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if args.first().and_then(|value| value.to_str()) != Some("--docx-save-worker") {
-        return None;
-    }
-    if args.len() != 4 {
-        return Some(2);
-    }
-    let destination = PathBuf::from(&args[1]);
-    let data_path = PathBuf::from(&args[2]);
-    let result_path = PathBuf::from(&args[3]);
-    let result = (|| -> Result<(), String> {
-        let data: DocxSaveData = serde_json::from_slice(
-            &std::fs::read(&data_path).map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
-        let package = std::fs::read(&data.package_path).map_err(|error| error.to_string())?;
-        let xml = std::fs::read(&data.xml_path).map_err(|error| error.to_string())?;
-        let document = DocxPackage::from_worker_parts(
-            data.source,
-            package,
-            xml,
-            data.model,
-            data.imported_legacy,
-        )
-        .map_err(|error| error.to_string())?;
-        document
-            .save_as(&destination)
-            .map_err(|error| error.to_string())
-    })();
-    let message = match &result {
-        Ok(()) => "ok".to_owned(),
-        Err(error) => error.clone(),
-    };
-    let _ = std::fs::write(&result_path, message);
-    Some(if result.is_ok() { 0 } else { 1 })
-}
-
-fn save_docx_isolated(package: &DocxPackage, destination: &Path) -> Result<(), String> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_nanos();
-    let data_path = std::env::temp_dir().join(format!(
-        "notoffice-docx-save-data-{}-{nonce}.json",
-        std::process::id()
-    ));
-    let result_path = std::env::temp_dir().join(format!(
-        "notoffice-docx-save-result-{}-{nonce}.txt",
-        std::process::id()
-    ));
-    let package_path = std::env::temp_dir().join(format!(
-        "notoffice-docx-save-package-{}-{nonce}.bin",
-        std::process::id()
-    ));
-    let xml_path = std::env::temp_dir().join(format!(
-        "notoffice-docx-save-xml-{}-{nonce}.bin",
-        std::process::id()
-    ));
-    let (package_bytes, xml_bytes, imported_legacy) = package.worker_parts();
-    std::fs::write(&package_path, package_bytes).map_err(|error| error.to_string())?;
-    std::fs::write(&xml_path, xml_bytes).map_err(|error| error.to_string())?;
-    let data = DocxSaveData {
-        source: package.source_path().to_path_buf(),
-        model: package.model.clone(),
-        imported_legacy,
-        package_path: package_path.clone(),
-        xml_path: xml_path.clone(),
-    };
-    std::fs::write(
-        &data_path,
-        serde_json::to_vec(&data).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut command = std::process::Command::new(executable);
-    command
-        .arg("--docx-save-worker")
-        .arg(destination)
-        .arg(&data_path)
-        .arg(&result_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let _job = liteoffice::worker_job::Job::assign(&child);
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < std::time::Duration::from_secs(60) => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Err(error) => {
-                let _ = child.kill();
-                for path in [&data_path, &result_path, &package_path, &xml_path] {
-                    let _ = std::fs::remove_file(path);
-                }
-                return Err(format!("DOCX save process failed: {error}"));
-            }
-        }
-    };
-    let message = std::fs::read_to_string(&result_path).unwrap_or_default();
-    for path in [&data_path, &result_path, &package_path, &xml_path] {
-        let _ = std::fs::remove_file(path);
-    }
-    match status {
-        Some(status) if status.success() => Ok(()),
-        Some(_) => Err(if message.is_empty() {
-            "DOCX save process failed".into()
-        } else {
-            message
-        }),
-        None => Err("DOCX save timed out".into()),
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct IsolatedDocx {
-    model: liteoffice::docx::DocumentModel,
-    images: Vec<liteoffice::docx::DocxImage>,
-}
-
-fn docx_worker_mode() -> Option<i32> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if args.first().and_then(|value| value.to_str()) != Some("--docx-parse-worker") {
-        return None;
-    }
-    if args.len() != 3 {
-        return Some(2);
-    }
-    let input = PathBuf::from(&args[1]);
-    let output = PathBuf::from(&args[2]);
-    let result = DocxPackage::open(&input);
-    let write = (|| -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&output)?;
-        match result {
-            Ok(package) => {
-                let isolated = IsolatedDocx {
-                    model: package.model,
-                    images: package.images,
-                };
-                serde_json::to_writer(&mut file, &isolated)
-                    .map_err(|error| std::io::Error::other(error.to_string()))?;
-            }
-            Err(error) => {
-                file.write_all(error.to_string().as_bytes())?;
-                return Err(std::io::Error::other(error.to_string()));
-            }
-        }
-        file.flush()?;
-        Ok(())
-    })();
-    Some(if write.is_ok() { 0 } else { 1 })
-}
-
-fn open_docx_isolated(path: &Path) -> Result<DocxPackage, String> {
-    if parser_isolation_disabled() {
-        return DocxPackage::open(path).map_err(|error| error.to_string());
-    }
-    let bytes = run_isolated_worker(path, "--docx-parse-worker", "docx")?;
-    let isolated: IsolatedDocx = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("DOCX parser returned invalid data: {error}"))?;
-    DocxPackage::from_isolated_model(path.to_path_buf(), isolated.model, isolated.images)
-        .map_err(|error| error.to_string())
 }

@@ -59,7 +59,14 @@ fn imported_doc_edits_and_font_size_roundtrip_without_overwriting_or_copying_mac
     assert!(package.requires_save_as());
     assert_eq!(package.model.fragment(0).unwrap().text, "Кот & <Ёжик>");
     package.model.fragment_mut(0).unwrap().text = " Изменено & <сохранено> ".into();
-    assert!(package.model.set_all_run_font_sizes(36));
+    assert!(package.model.format_range(
+        Default::default(),
+        package.model.end(),
+        liteoffice::docx::FormatChange {
+            size: Some(36),
+            ..Default::default()
+        }
+    ));
     assert!(package.save_as(&source).is_err());
     let alias = folder.path().join("alias.docx");
     fs::hard_link(&source, &alias).unwrap();
@@ -70,7 +77,13 @@ fn imported_doc_edits_and_font_size_roundtrip_without_overwriting_or_copying_mac
     assert_eq!(package.source_path(), output);
     let reopened = DocxPackage::open(&output).unwrap();
     assert_eq!(reopened.model, package.model);
-    assert_eq!(reopened.model.common_font_size(), Some(36));
+    assert_eq!(
+        reopened
+            .model
+            .range_format(Default::default(), reopened.model.end())
+            .0,
+        Some(36)
+    );
     assert_eq!(fs::read(&source).unwrap(), original);
     let mut archive = zip::ZipArchive::new(File::open(&output).unwrap()).unwrap();
     for i in 0..archive.len() {

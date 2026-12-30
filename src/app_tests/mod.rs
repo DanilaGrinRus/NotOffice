@@ -1,5 +1,6 @@
 use super::*;
 use liteoffice::docx::{DocumentBlock, DocumentModel, Paragraph, TableRow, TextFragment};
+use liteoffice::xlsx::XlsxPackage;
 use std::fs::File;
 use std::io::Write;
 use zip::write::SimpleFileOptions;
@@ -14,6 +15,7 @@ fn paragraph(text: &str) -> Paragraph {
             font_size_half_points: None,
             format: Default::default(),
             style: Default::default(),
+            look: None,
         }],
         ..Paragraph::default()
     }
@@ -511,7 +513,12 @@ fn recovered_images_tables_fonts_and_print_plan_survive_a_second_crash() {
     app.initialize_recovery(root.clone());
     app.request_open_path(source.clone());
     edit_first_text(&mut app, "Несохранённый документ Ё");
-    app.docx.as_mut().unwrap().model.set_all_run_font_sizes(30);
+    app.select_all_docx();
+    let size = FormatChange {
+        size: Some(30),
+        ..Default::default()
+    };
+    app.format_docx_selection(size, false);
     let expected_model = app.docx.as_ref().unwrap().model.clone();
     let package = app.docx.as_ref().unwrap();
     let expected_print = docx_print_blocks(

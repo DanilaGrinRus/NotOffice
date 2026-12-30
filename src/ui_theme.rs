@@ -7,7 +7,7 @@
 //! brightest thing on screen.
 
 use eframe::egui::{
-    self, Color32, FontFamily, FontId, Margin, Response, RichText, Rounding, Sense, Stroke,
+    self, Color32, CornerRadius, FontFamily, FontId, Margin, Response, RichText, Sense, Stroke,
     TextStyle, Ui, Vec2, Widget,
 };
 use liteoffice::theme::Theme;
@@ -390,20 +390,20 @@ pub fn install(ctx: &egui::Context, theme: Theme) {
     visuals.panel_fill = p.canvas;
     visuals.window_fill = p.card;
     visuals.window_stroke = Stroke::new(1.0_f32, p.line);
-    visuals.window_rounding = Rounding::same(10.0);
+    visuals.window_corner_radius = CornerRadius::same(10);
     visuals.window_shadow = egui::epaint::Shadow {
-        offset: egui::vec2(0.0, 8.0),
-        blur: 26.0,
-        spread: 0.0,
+        offset: [0, 8],
+        blur: 26,
+        spread: 0,
         color: Color32::from_black_alpha(38),
     };
     visuals.popup_shadow = egui::epaint::Shadow {
-        offset: egui::vec2(0.0, 4.0),
-        blur: 14.0,
-        spread: 0.0,
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
         color: Color32::from_black_alpha(30),
     };
-    visuals.menu_rounding = Rounding::same(8.0);
+    visuals.menu_corner_radius = CornerRadius::same(8);
     visuals.extreme_bg_color = p.field_bg;
     visuals.faint_bg_color = p.soft_bg;
     visuals.code_bg_color = p.soft_bg;
@@ -422,31 +422,31 @@ pub fn install(ctx: &egui::Context, theme: Theme) {
     widgets.noninteractive.bg_fill = p.card;
     widgets.noninteractive.weak_bg_fill = p.card;
     widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.line);
-    widgets.noninteractive.rounding = Rounding::same(6.0);
+    widgets.noninteractive.corner_radius = CornerRadius::same(6);
     widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.ink);
 
     widgets.inactive.bg_fill = p.soft_bg;
     widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
     widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.line_soft);
-    widgets.inactive.rounding = Rounding::same(6.0);
+    widgets.inactive.corner_radius = CornerRadius::same(6);
     widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.ink);
 
     widgets.hovered.bg_fill = p.hover;
     widgets.hovered.weak_bg_fill = p.hover;
     widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.line);
-    widgets.hovered.rounding = Rounding::same(6.0);
+    widgets.hovered.corner_radius = CornerRadius::same(6);
     widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.ink);
 
     widgets.active.bg_fill = p.accent_soft;
     widgets.active.weak_bg_fill = p.pressed;
     widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
-    widgets.active.rounding = Rounding::same(6.0);
+    widgets.active.corner_radius = CornerRadius::same(6);
     widgets.active.fg_stroke = Stroke::new(1.0_f32, p.ink);
 
     widgets.open.bg_fill = p.accent_soft;
     widgets.open.weak_bg_fill = p.accent_soft;
     widgets.open.bg_stroke = Stroke::new(1.0_f32, p.line);
-    widgets.open.rounding = Rounding::same(6.0);
+    widgets.open.corner_radius = CornerRadius::same(6);
     widgets.open.fg_stroke = Stroke::new(1.0_f32, p.ink);
 
     style.visuals = visuals;
@@ -476,8 +476,8 @@ pub fn install(ctx: &egui::Context, theme: Theme) {
     spacing.item_spacing = Vec2::new(6.0, 4.0);
     spacing.button_padding = Vec2::new(10.0, 4.0);
     spacing.interact_size = Vec2::new(28.0, 24.0);
-    spacing.window_margin = Margin::same(14.0);
-    spacing.menu_margin = Margin::same(6.0);
+    spacing.window_margin = Margin::same(14);
+    spacing.menu_margin = Margin::same(6);
     spacing.indent = 14.0;
     spacing.slider_width = 110.0;
     spacing.combo_width = 104.0;
@@ -517,10 +517,10 @@ pub fn hairline(ui: &mut Ui) {
 
 /// A small rounded tag, e.g. `DOCX` or `RECOVERED`.
 pub fn chip(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) -> Response {
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(bg)
-        .rounding(Rounding::same(4.0))
-        .inner_margin(Margin::symmetric(5.0, 1.0))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(5, 1))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(text)
@@ -541,12 +541,16 @@ pub fn dot(ui: &mut Ui, color: Color32) -> Response {
 /// The product mark: a solid rounded tile with a sheet of paper.
 pub fn brand_mark(ui: &mut Ui, size: f32, filled: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let rounding = Rounding::same(size * 0.26);
+    let rounding = size * 0.26;
     if filled {
         ui.painter().rect_filled(rect, rounding, palette().accent);
     } else {
-        ui.painter()
-            .rect_stroke(rect, rounding, Stroke::new(1.2_f32, palette().accent));
+        ui.painter().rect_stroke(
+            rect,
+            rounding,
+            Stroke::new(1.2_f32, palette().accent),
+            egui::StrokeKind::Middle,
+        );
     }
     let paper = egui::Rect::from_center_size(rect.center(), Vec2::new(size * 0.44, size * 0.58));
     let paper_color = if filled {
@@ -554,8 +558,7 @@ pub fn brand_mark(ui: &mut Ui, size: f32, filled: bool) {
     } else {
         palette().accent
     };
-    ui.painter()
-        .rect_filled(paper, Rounding::same(size * 0.06), paper_color);
+    ui.painter().rect_filled(paper, size * 0.06, paper_color);
     let ink = if filled {
         palette().accent
     } else {
@@ -636,8 +639,13 @@ fn seg(painter: &egui::Painter, points: [egui::Pos2; 2], stroke: Stroke) {
     painter.line_segment(points, stroke);
 }
 
-fn outline(painter: &egui::Painter, rect: egui::Rect, rounding: Rounding, stroke: Stroke) {
-    painter.rect_stroke(rect, rounding, stroke);
+fn outline(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    rounding: impl Into<CornerRadius>,
+    stroke: Stroke,
+) {
+    painter.rect_stroke(rect, rounding, stroke, egui::StrokeKind::Middle);
 }
 
 fn disc(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: Color32) {
@@ -678,19 +686,19 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: 
             outline(
                 painter,
                 egui::Rect::from_min_max(point(2.4, 2.2), point(13.6, 13.6)),
-                Rounding::same(1.6),
+                1.6,
                 stroke,
             );
             // Filled shutter and label read as a floppy disk at 16 px.
             painter.rect_filled(
                 egui::Rect::from_min_max(point(5.4, 2.2), point(10.6, 6.2)),
-                Rounding::ZERO,
+                CornerRadius::ZERO,
                 color,
             );
             outline(
                 painter,
                 egui::Rect::from_min_max(point(4.8, 9.8), point(11.2, 13.6)),
-                Rounding::ZERO,
+                CornerRadius::ZERO,
                 Stroke::new(1.2_f32, color),
             );
         }
@@ -716,19 +724,19 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: 
             outline(
                 painter,
                 egui::Rect::from_min_max(point(4.8, 1.8), point(11.2, 5.8)),
-                Rounding::same(1.0),
+                CornerRadius::same(1),
                 Stroke::new(1.25_f32, color),
             );
             outline(
                 painter,
                 egui::Rect::from_min_max(point(2.2, 5.8), point(13.8, 10.6)),
-                Rounding::same(1.4),
+                1.4,
                 stroke,
             );
             outline(
                 painter,
                 egui::Rect::from_min_max(point(4.8, 10.6), point(11.2, 13.8)),
-                Rounding::ZERO,
+                CornerRadius::ZERO,
                 Stroke::new(1.25_f32, color),
             );
             disc(painter, point(11.2, 7.6), 0.75 * scale, color);
@@ -786,7 +794,7 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: 
             outline(
                 painter,
                 egui::Rect::from_min_max(point(3.6, 7.4), point(12.4, 13.4)),
-                Rounding::same(1.4),
+                1.4,
                 stroke,
             );
             let shackle = arc_points(point(8.0, 7.4), 2.9 * scale, 180.0, 180.0);
@@ -833,7 +841,7 @@ impl Widget for IconButton<'_> {
         let (rect, response) = ui.allocate_exact_size(self.size, Sense::click());
         let enabled = ui.is_enabled();
         let painter = ui.painter();
-        let rounding = Rounding::same(6.0);
+        let rounding = CornerRadius::same(6);
         let hovered = response.hovered() && enabled;
 
         if self.selected && enabled {
@@ -893,7 +901,7 @@ impl Widget for PrimaryButton<'_> {
         } else {
             palette().accent
         };
-        ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
+        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
         let origin = rect.center() - galley.size() * 0.5;
         ui.painter().galley(origin, galley, palette().on_accent);
         if enabled {
@@ -909,24 +917,24 @@ impl Widget for PrimaryButton<'_> {
 // ---------------------------------------------------------------------------
 
 pub fn bar_frame() -> egui::Frame {
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(chrome())
-        .inner_margin(Margin::symmetric(10.0, 0.0))
+        .inner_margin(Margin::symmetric(10, 0))
 }
 
 pub fn strip_frame() -> egui::Frame {
-    egui::Frame::none().fill(chrome()).inner_margin(Margin {
-        left: 12.0,
-        right: 12.0,
-        top: 4.0,
-        bottom: 2.0,
+    egui::Frame::NONE.fill(chrome()).inner_margin(Margin {
+        left: 12,
+        right: 12,
+        top: 4,
+        bottom: 2,
     })
 }
 
 pub fn status_frame() -> egui::Frame {
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(soft_bg())
-        .inner_margin(Margin::symmetric(12.0, 0.0))
+        .inner_margin(Margin::symmetric(12, 0))
 }
 
 /// A 1px rule at the bottom edge of the current panel.

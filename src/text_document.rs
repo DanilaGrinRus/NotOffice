@@ -37,9 +37,157 @@ impl TextKind {
         }
     }
 }
+/// How the file stores its text. Kept from open to save, so that editing a
+/// Windows-1251 file with CRLF line ends does not convert it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextFormat {
+    encoding: &'static encoding_rs::Encoding,
+    bom: bool,
+    crlf: bool,
+}
+
+impl Default for TextFormat {
+    fn default() -> Self {
+        Self {
+            encoding: encoding_rs::UTF_8,
+            bom: false,
+            crlf: false,
+        }
+    }
+}
+
+impl TextFormat {
+    fn detect(bytes: &[u8]) -> Self {
+        use encoding_rs::{Encoding, UTF_8};
+        let (encoding, bom) = match Encoding::for_bom(bytes) {
+            Some((encoding, _)) => (encoding, true),
+            None if std::str::from_utf8(bytes).is_ok() => (UTF_8, false),
+            None => (Self::guess_code_page(bytes), false),
+        };
+        let crlf = if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
+            encoding.decode(bytes).0.contains("\r\n")
+        } else {
+            // In a file with mixed line ends the prevailing kind wins.
+            let pairs = bytes.windows(2).filter(|pair| *pair == b"\r\n").count();
+            let feeds = bytes.iter().filter(|byte| **byte == b'\n').count();
+            pairs > 0 && pairs * 2 >= feeds
+        };
+        Self {
+            encoding,
+            bom,
+            crlf,
+        }
+    }
+
+    /// Old files carry no mark of their code page. Russian text shows itself by
+    /// neighbouring Cyrillic letters, Western text by single accented letters
+    /// among Latin ones. Signs such as « or № say nothing.
+    fn guess_code_page(bytes: &[u8]) -> &'static encoding_rs::Encoding {
+        use encoding_rs::{IBM866, WINDOWS_1251, WINDOWS_1252};
+        let cyrillic = |c: char| ('А'..='я').contains(&c) || matches!(c, 'Ё' | 'ё');
+        // Pairs that occur in real words: the second letter is lower case, or
+        // both are capitals.
+        let words = |encoding: &'static encoding_rs::Encoding, bytes: &[u8]| {
+            let text = encoding.decode_without_bom_handling(bytes).0;
+            let next = text.chars().skip(1);
+            text.chars()
+                .zip(next)
+                .filter(|(a, b)| {
+                    cyrillic(*a)
+                        && cyrillic(*b)
+                        && (b.is_lowercase() || (a.is_uppercase() && a != b))
+                })
+                .count()
+        };
+        // Horizontal lines of a DOS table: "ННН" and "ДДД" on a Windows page.
+        let frames = bytes
+            .windows(3)
+            .filter(|run| run == &[0xc4; 3] || run == &[0xcd; 3])
+            .count();
+        // With such lines, the other parts of the frame are no letters either.
+        let unframed: Vec<u8> = bytes
+            .iter()
+            .map(|byte| match byte {
+                0xb0..=0xdf if frames > 0 => b' ',
+                byte => *byte,
+            })
+            .collect();
+        // A dash or a number sign standing alone and a quote closing a word are
+        // Windows typography; the DOS page has letters and lines there.
+        let before = |index: usize| index.checked_sub(1).map_or(b' ', |at| bytes[at]);
+        let after = |index: usize| bytes.get(index + 1).copied().unwrap_or(b' ');
+        let signs = bytes
+            .iter()
+            .enumerate()
+            .filter(|(index, byte)| match byte {
+                0x96 | 0x97 | 0xb9 | 0x85 => {
+                    before(*index) == b' ' && !after(*index).is_ascii_graphic()
+                }
+                0xbb => frames == 0 && before(*index) >= 0xc0,
+                _ => false,
+            })
+            .count();
+        let windows = words(WINDOWS_1251, &unframed) + 2 * signs;
+        let dos = words(IBM866, bytes) + frames;
+        let accented = bytes
+            .windows(2)
+            .filter(|pair| {
+                (pair[0].is_ascii_alphabetic() && pair[1] >= 0xc0)
+                    || (pair[0] >= 0xc0 && pair[1].is_ascii_lowercase())
+            })
+            .count();
+        if accented > windows.max(dos) {
+            WINDOWS_1252
+        } else if dos > windows {
+            IBM866
+        } else {
+            WINDOWS_1251
+        }
+    }
+
+    pub fn encoding_name(self) -> &'static str {
+        match self.encoding.name() {
+            "IBM866" => "CP866",
+            name => name,
+        }
+    }
+
+    fn encode(&mut self, text: &str) -> Vec<u8> {
+        let text = if self.crlf {
+            std::borrow::Cow::Owned(text.replace('\n', "\r\n"))
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
+        let utf16 = |unit: fn(u16) -> [u8; 2]| -> Vec<u8> {
+            std::iter::once(0xfeff)
+                .chain(text.encode_utf16())
+                .flat_map(unit)
+                .collect()
+        };
+        if self.encoding == encoding_rs::UTF_16LE {
+            return utf16(u16::to_le_bytes);
+        }
+        if self.encoding == encoding_rs::UTF_16BE {
+            return utf16(u16::to_be_bytes);
+        }
+        let (mut bytes, _, lossy) = self.encoding.encode(&text);
+        if lossy {
+            // A character the old code page lacks: UTF-8 keeps it.
+            (self.encoding, self.bom) = (encoding_rs::UTF_8, false);
+            bytes = std::borrow::Cow::Borrowed(text.as_bytes());
+        }
+        if self.bom {
+            [b"\xef\xbb\xbf", bytes.as_ref()].concat()
+        } else {
+            bytes.into_owned()
+        }
+    }
+}
+
 pub struct TextDocument {
     pub text: String,
     pub kind: TextKind,
+    pub format: TextFormat,
     path: Option<PathBuf>,
     protected_origin: Option<PathBuf>,
     fingerprint: Option<SourceFingerprint>,
@@ -50,6 +198,7 @@ impl Default for TextDocument {
         Self {
             text: String::new(),
             kind: TextKind::Txt,
+            format: TextFormat::default(),
             path: None,
             protected_origin: None,
             fingerprint: None,
@@ -64,6 +213,7 @@ impl TextDocument {
         Self {
             text,
             kind,
+            format: TextFormat::default(),
             path: None,
             protected_origin: origin,
             fingerprint: None,
@@ -99,10 +249,20 @@ impl TextDocument {
 
     pub fn from_isolated(kind: TextKind, text: String, path: &Path) -> Result<Self, DocxError> {
         let fingerprint = source_fingerprint(path)?;
+        let format = if kind == TextKind::Rtf {
+            TextFormat::default()
+        } else {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take(LIMIT as u64)
+                .read_to_end(&mut bytes)?;
+            TextFormat::detect(&bytes)
+        };
         Ok(Self {
             saved_text: text.clone(),
             text,
             kind,
+            format,
             path: Some(path.to_path_buf()),
             protected_origin: (kind == TextKind::Rtf).then(|| path.to_path_buf()),
             fingerprint: Some(fingerprint),
@@ -127,13 +287,14 @@ impl TextDocument {
         std::fs::File::open(path)?
             .take((LIMIT + 1) as u64)
             .read_to_end(&mut bytes)?;
-        let text = decode(TextKind::Txt, &bytes)?;
+        let text = decode_unicode(&bytes)?;
         if source_fingerprint(path)? != before {
             return Err(DocxError::SourceChanged);
         }
         Ok(Self {
             text: text.clone(),
             kind: TextKind::Txt,
+            format: TextFormat::default(),
             path: None,
             protected_origin: Some(path.to_path_buf()),
             fingerprint: None,
@@ -145,6 +306,7 @@ impl TextDocument {
         Ok(Self {
             text: text.clone(),
             kind: TextKind::Txt,
+            format: TextFormat::default(),
             path: None,
             protected_origin: Some(path.to_path_buf()),
             fingerprint: None,
@@ -167,6 +329,11 @@ impl TextDocument {
             saved_text: text.clone(),
             text,
             kind,
+            format: if kind == TextKind::Rtf {
+                TextFormat::default()
+            } else {
+                TextFormat::detect(&bytes)
+            },
             path: Some(path.to_path_buf()),
             protected_origin: (kind == TextKind::Rtf).then(|| path.to_path_buf()),
             fingerprint: Some(before),
@@ -220,10 +387,23 @@ impl TextDocument {
             Ok(())
         };
         check()?;
+        if self.text.contains('\r') {
+            // Pasted line ends; the file keeps its own kind.
+            self.text = self.text.replace("\r\n", "\n").replace('\r', "\n");
+        }
         let bytes = if kind == TextKind::Rtf {
             encode_rtf(&self.text).into_bytes()
         } else {
-            self.text.as_bytes().to_vec()
+            let bytes = self.format.encode(&self.text);
+            if decode(kind, &bytes).is_ok_and(|text| text == self.text) {
+                bytes
+            } else {
+                // Too little text to tell one old code page from another when
+                // the file is opened again. UTF-8 is never mistaken.
+                self.format.encoding = encoding_rs::UTF_8;
+                self.format.bom = false;
+                self.format.encode(&self.text)
+            }
         };
         if bytes.len() > LIMIT {
             return Err(DocxError::ResourceLimit(
@@ -267,28 +447,43 @@ fn decode(kind: TextKind, bytes: &[u8]) -> Result<String, DocxError> {
     if kind == TextKind::Rtf {
         return decode_rtf(bytes);
     }
-    let (encoding, start) = if bytes.starts_with(&[0xff, 0xfe]) {
-        (Some(encoding_rs::UTF_16LE), 2)
-    } else if bytes.starts_with(&[0xfe, 0xff]) {
-        (Some(encoding_rs::UTF_16BE), 2)
+    let format = TextFormat::detect(bytes);
+    let text = if format.bom || format.encoding == encoding_rs::UTF_8 {
+        decode_unicode(bytes)?
     } else {
-        (None, 0)
-    };
-    let text = if let Some(encoding) = encoding {
-        let (text, _, errors) = encoding.decode(&bytes[start..]);
-        if errors {
-            return Err(DocxError::InvalidPackage("invalid UTF-16 text".into()));
+        let (text, _) = format.encoding.decode_without_bom_handling(bytes);
+        if text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\u{c}'))
+        {
+            return Err(DocxError::InvalidPackage("binary data, not text".into()));
         }
         text.into_owned()
-    } else {
-        std::str::from_utf8(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes))
-            .map_err(|_| DocxError::InvalidPackage("text must be UTF-8 or UTF-16 with BOM".into()))?
-            .to_owned()
     };
+    // The editor works with one line end; `TextFormat` restores the original.
+    Ok(if format.crlf {
+        text.replace("\r\n", "\n")
+    } else {
+        text
+    })
+}
+
+/// UTF-8, or UTF-16 with a byte order mark; nothing is guessed.
+fn decode_unicode(bytes: &[u8]) -> Result<String, DocxError> {
+    if bytes.len() > LIMIT {
+        return Err(DocxError::ResourceLimit("text exceeds 8 MiB".into()));
+    }
+    let encoding = encoding_rs::Encoding::for_bom(bytes).map_or(encoding_rs::UTF_8, |(e, _)| e);
+    let (text, errors) = encoding.decode_with_bom_removal(bytes);
+    if errors {
+        return Err(DocxError::InvalidPackage(
+            "text must be UTF-8 or UTF-16 with BOM".into(),
+        ));
+    }
     if text.contains('\0') {
         return Err(DocxError::InvalidPackage("binary NUL in text".into()));
     }
-    Ok(text)
+    Ok(text.into_owned())
 }
 
 #[derive(Clone, Copy)]
@@ -296,16 +491,45 @@ struct RtfState {
     skip: bool,
     uc: usize,
     page: u16,
+    /// Inside the font table.
+    fonts: bool,
+    font: Option<i32>,
 }
 fn decode_rtf(bytes: &[u8]) -> Result<String, DocxError> {
     let invalid = || DocxError::InvalidPackage("invalid or unsupported basic RTF".into());
     if !bytes.starts_with(b"{\\rtf") {
         return Err(invalid());
     }
+    // The character set of the font in use wins over the code page: a document
+    // may be declared Western and still be written in a Russian font.
+    let mut charsets = std::collections::HashMap::<i32, i32>::new();
+    let mut default_font = 0;
     let mut state = RtfState {
         skip: false,
         uc: 1,
         page: 1252,
+        fonts: false,
+        font: None,
+    };
+    let page_of =
+        |state: RtfState, charsets: &std::collections::HashMap<i32, i32>, default| match charsets
+            .get(&state.font.unwrap_or(default))
+        {
+            Some(204) => 1251,
+            Some(238) => 1250,
+            Some(161) => 1253,
+            Some(162) => 1254,
+            Some(186) => 1257,
+            _ => state.page,
+        };
+    let encoding_of = |page: u16| match page {
+        1251 => encoding_rs::WINDOWS_1251,
+        866 => encoding_rs::IBM866,
+        1250 => encoding_rs::WINDOWS_1250,
+        1253 => encoding_rs::WINDOWS_1253,
+        1254 => encoding_rs::WINDOWS_1254,
+        1257 => encoding_rs::WINDOWS_1257,
+        _ => encoding_rs::WINDOWS_1252,
     };
     let mut stack = Vec::new();
     let mut out = Vec::<u16>::new();
@@ -347,13 +571,9 @@ fn decode_rtf(bytes: &[u8]) -> Result<String, DocxError> {
                     let s = std::str::from_utf8(hex).map_err(|_| invalid())?;
                     let value = u8::from_str_radix(s, 16).map_err(|_| invalid())?;
                     at += 2;
-                    let encoding = if state.page == 1251 {
-                        encoding_rs::WINDOWS_1251
-                    } else {
-                        encoding_rs::WINDOWS_1252
-                    };
                     let data = [value];
-                    let (s, _, _) = encoding.decode(&data);
+                    let (s, _) = encoding_of(page_of(state, &charsets, default_font))
+                        .decode_without_bom_handling(&data);
                     emit(&mut out, state, &mut fallback, &s);
                     continue;
                 }
@@ -365,6 +585,8 @@ fn decode_rtf(bytes: &[u8]) -> Result<String, DocxError> {
                         b'~' => "\u{a0}",
                         b'_' => "\u{2011}",
                         b'-' => "\u{ad}",
+                        // The same as a paragraph mark.
+                        b'\r' | b'\n' => "\n",
                         _ => "",
                     };
                     if !value.is_empty() {
@@ -401,11 +623,20 @@ fn decode_rtf(bytes: &[u8]) -> Result<String, DocxError> {
                     "fonttbl" | "colortbl" | "stylesheet" | "info" | "pict" | "object"
                     | "objdata" | "datastore" | "themedata" | "fldinst" | "header" | "footer"
                     | "filetbl" | "revtbl" | "listtable" | "listoverridetable" | "generator" => {
-                        state.skip = true
+                        state.skip = true;
+                        state.fonts = word == "fonttbl";
+                    }
+                    "f" if number.is_some() => state.font = number,
+                    "deff" => default_font = number.unwrap_or(0),
+                    "plain" => state.font = None,
+                    "fcharset" if state.fonts => {
+                        if let (Some(font), Some(charset)) = (state.font, number) {
+                            charsets.insert(font, charset);
+                        }
                     }
                     "ansicpg" => {
                         let n = number.ok_or_else(invalid)?;
-                        if !matches!(n, 1251 | 1252) {
+                        if !matches!(n, 866 | 1250..=1254 | 1257) {
                             return Err(invalid());
                         }
                         state.page = n as u16;
@@ -436,7 +667,18 @@ fn decode_rtf(bytes: &[u8]) -> Result<String, DocxError> {
                             .ok_or_else(invalid)?;
                     }
                     "par" | "line" => emit(&mut out, state, &mut fallback, "\n"),
-                    "tab" => emit(&mut out, state, &mut fallback, "\t"),
+                    "page" | "sect" | "row" | "nestrow" => {
+                        emit(&mut out, state, &mut fallback, "\n")
+                    }
+                    "tab" | "cell" | "nestcell" => emit(&mut out, state, &mut fallback, "\t"),
+                    "emdash" => emit(&mut out, state, &mut fallback, "—"),
+                    "endash" => emit(&mut out, state, &mut fallback, "–"),
+                    "lquote" => emit(&mut out, state, &mut fallback, "‘"),
+                    "rquote" => emit(&mut out, state, &mut fallback, "’"),
+                    "ldblquote" => emit(&mut out, state, &mut fallback, "“"),
+                    "rdblquote" => emit(&mut out, state, &mut fallback, "”"),
+                    "bullet" => emit(&mut out, state, &mut fallback, "•"),
+                    "emspace" | "enspace" | "qmspace" => emit(&mut out, state, &mut fallback, " "),
                     _ => {}
                 }
             }
@@ -448,12 +690,8 @@ fn decode_rtf(bytes: &[u8]) -> Result<String, DocxError> {
                     continue;
                 }
                 let data = [value];
-                let encoding = if state.page == 1251 {
-                    encoding_rs::WINDOWS_1251
-                } else {
-                    encoding_rs::WINDOWS_1252
-                };
-                let (s, _, _) = encoding.decode(&data);
+                let (s, _) = encoding_of(page_of(state, &charsets, default_font))
+                    .decode_without_bom_handling(&data);
                 emit(&mut out, state, &mut fallback, &s);
             }
         }
@@ -524,8 +762,107 @@ mod tests {
         utf16.extend("Ёжик".encode_utf16().flat_map(u16::to_le_bytes));
         assert_eq!(decode(TextKind::Txt, &utf16).unwrap(), "Ёжик");
         assert!(decode(TextKind::Txt, b"binary\0data").is_err());
-        assert!(decode(TextKind::Txt, &[0xff, 0x42]).is_err());
+        assert!(decode_unicode(&[0xff, 0x42]).is_err());
+        assert!(decode(TextKind::Txt, &[0xc0, 0x01, 0xc1]).is_err());
     }
+    #[test]
+    fn encoding_and_line_ends_survive_editing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        let text = "Привет, мир\r\nвторая строка\r\n";
+        let utf16 = |unit: fn(u16) -> [u8; 2]| -> Vec<u8> {
+            std::iter::once(0xfeff)
+                .chain(text.encode_utf16())
+                .flat_map(unit)
+                .collect()
+        };
+        let edited = |bytes: Vec<u8>, name: &str| {
+            std::fs::write(&path, &bytes).unwrap();
+            for isolated in [false, true] {
+                let mut document = TextDocument::open(&path).unwrap();
+                if isolated {
+                    document =
+                        TextDocument::from_isolated(document.kind, document.text, &path).unwrap();
+                }
+                assert_eq!(document.text, "Привет, мир\nвторая строка\n", "{name}");
+                assert_eq!(document.format.encoding_name(), name);
+                document.text.push('Ё');
+                document.save(&path).unwrap();
+                document.text.pop();
+                document.save(&path).unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), bytes, "{name}");
+            }
+        };
+        edited(text.into(), "UTF-8");
+        edited([b"\xef\xbb\xbf", text.as_bytes()].concat(), "UTF-8");
+        edited(
+            encoding_rs::WINDOWS_1251.encode(text).0.into(),
+            "windows-1251",
+        );
+        edited(encoding_rs::IBM866.encode(text).0.into(), "CP866");
+        edited(utf16(u16::to_le_bytes), "UTF-16LE");
+        edited(utf16(u16::to_be_bytes), "UTF-16BE");
+
+        // Western text, and Russian text with more signs than letters.
+        let named = |bytes: &[u8]| TextFormat::detect(bytes).encoding_name();
+        for table in [
+            "╔═══════╦══════╗\r\n║ Товар ║ Цена ║\r\n╚═══════╩══════╝",
+            "├───┼───┤\r\n│ 1 │ 2 │\r\n├───┼───┤",
+        ] {
+            assert_eq!(
+                named(&encoding_rs::IBM866.encode(table).0),
+                "CP866",
+                "{table}"
+            );
+        }
+        let shout = "УРАННН! Привет всем, это обычный текст";
+        assert_eq!(
+            named(&encoding_rs::WINDOWS_1251.encode(shout).0),
+            "windows-1251"
+        );
+        assert_eq!(
+            named(&encoding_rs::WINDOWS_1252.encode("Un café crème, déjà vu").0),
+            "windows-1252"
+        );
+        let signs = "«» — № … «» — 1\u{a0}000 «да»";
+        assert_eq!(
+            named(&encoding_rs::WINDOWS_1251.encode(signs).0),
+            "windows-1251"
+        );
+        assert_eq!(named(&encoding_rs::IBM866.encode("ПРИВЕТ, Мир").0), "CP866");
+        assert!(!TextFormat::detect("а\nб\nв\r\n".as_bytes()).crlf);
+
+        // One letter fits several code pages; it must still be saved safely.
+        std::fs::write(&path, encoding_rs::WINDOWS_1251.encode("Текст").0).unwrap();
+        let mut document = TextDocument::open(&path).unwrap();
+        document.text = "Ё".into();
+        document.save(&path).unwrap();
+        assert_eq!(TextDocument::open(&path).unwrap().text, "Ё");
+        document.text = "а\r\nб\rв".into();
+        document.save(&path).unwrap();
+        assert_eq!(TextDocument::open(&path).unwrap().text, "а\nб\nв");
+
+        std::fs::write(&path, encoding_rs::WINDOWS_1251.encode("Текст").0).unwrap();
+        let mut document = TextDocument::open(&path).unwrap();
+        document.text.push('🙂');
+        document.save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "Текст🙂");
+    }
+
+    #[test]
+    fn rtf_with_a_russian_font_ignores_the_western_code_page() {
+        let bytes = br"{\rtf1\ansi\ansicpg1252{\fonttbl{\f0\fcharset204 Arial;}}\f0 \'cf\'f0\'e8}";
+        assert_eq!(decode_rtf(bytes).unwrap(), "При");
+        // Word lists Cyrillic variants in the font table of every document.
+        let western = br"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fcharset0 Times;}{\f7\fcharset204 Times Cyr;}}caf\'e9 {\f7 \'e4\'e0} \'e9}";
+        assert_eq!(decode_rtf(western).unwrap(), "café да é");
+        let signs = b"{\\rtf1 He said \\ldblquote yes\\rdblquote \\emdash it\\rquote s 5\\endash 6\\\na\\cell b\\cell\\row}";
+        assert_eq!(
+            decode_rtf(signs).unwrap(),
+            "He said “yes”—it’s 5–6\na\tb\t\n"
+        );
+    }
+
     #[test]
     fn text_save_as_backups_and_conflict_keep_unsaved_edits() {
         let dir = tempfile::tempdir().unwrap();

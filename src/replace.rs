@@ -206,7 +206,8 @@ mod tests {
                 (after.id, after.run_id, after.font_size_half_points)
             );
         }
-        let rewritten = rewrite_document_xml(XML, &all.model).unwrap();
+        let rewritten =
+            rewrite_document_xml(XML, &all.model, &parse_document_xml(XML).unwrap()).unwrap();
         assert_eq!(parse_document_xml(&rewritten).unwrap(), all.model);
         let xml = String::from_utf8(rewritten).unwrap();
         assert!(xml.contains("<w:b/>") && xml.contains("<w:i/>"));
@@ -218,7 +219,8 @@ mod tests {
         let model = parse_document_xml(XML).unwrap();
         for replacement in ["", " <&> ", "Ёжик 🦔"] {
             let edit = docx(&model, "abcd", replacement, Selection::All).unwrap();
-            let rewritten = rewrite_document_xml(XML, &edit.model).unwrap();
+            let rewritten =
+                rewrite_document_xml(XML, &edit.model, &parse_document_xml(XML).unwrap()).unwrap();
             assert_eq!(parse_document_xml(&rewritten).unwrap(), edit.model);
             assert_eq!(edit.model.paragraphs[0].fragments[0].text, replacement);
         }
@@ -233,8 +235,15 @@ mod tests {
         let edit = docx(&edit.model, "i", "X", Selection::All).unwrap();
         assert_eq!(text(&edit.model), "Кот XX Кот");
         assert_eq!(
-            parse_document_xml(&rewrite_document_xml(xml.as_bytes(), &edit.model).unwrap())
-                .unwrap(),
+            parse_document_xml(
+                &rewrite_document_xml(
+                    xml.as_bytes(),
+                    &edit.model,
+                    &parse_document_xml(xml.as_bytes()).unwrap()
+                )
+                .unwrap()
+            )
+            .unwrap(),
             edit.model
         );
     }
@@ -332,6 +341,7 @@ mod tests {
                                 font_size_half_points: Some(20 + id as u16),
                                 format: Default::default(),
                                 style: Default::default(),
+                                look: None,
                             })
                             .collect(),
                             ..Default::default()

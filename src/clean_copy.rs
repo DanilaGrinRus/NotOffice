@@ -186,8 +186,8 @@ fn validate_clean_package(
             "clean DOCX image count did not round-trip".into(),
         ));
     }
-    let file = std::fs::File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
+    let bytes = std::fs::read(path)?;
+    let mut archive = ZipArchive::new(std::io::Cursor::new(bytes.as_slice()))?;
     let allowed = |name: &str| {
         matches!(
             name,
@@ -690,6 +690,7 @@ mod tests {
                         font_size_half_points: Some(24),
                         format: Default::default(),
                         style: Default::default(),
+                        look: None,
                     }],
                     ..Default::default()
                 },
@@ -701,6 +702,7 @@ mod tests {
                         font_size_half_points: None,
                         format: Default::default(),
                         style: Default::default(),
+                        look: None,
                     }],
                     ..Default::default()
                 },
@@ -800,6 +802,7 @@ mod tests {
                     font_size_half_points: None,
                     format: Default::default(),
                     style: Default::default(),
+                    look: None,
                 }],
                 ..Default::default()
             }],
@@ -807,6 +810,7 @@ mod tests {
             ..Default::default()
         };
         let images = vec![DocxImage {
+            anchor: None,
             bytes: b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec(),
             paragraph_index: 0,
             extent_emu: None,

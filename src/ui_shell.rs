@@ -10,6 +10,7 @@ use crate::ui_theme as theme;
 use crate::ui_theme::Icon;
 use eframe::egui;
 use egui::{Align, Color32, Layout, RichText, Sense, Stroke, Vec2};
+use liteoffice::docx::FormatChange;
 use liteoffice::text_document::TextKind;
 use liteoffice::{tfm, tr};
 
@@ -225,9 +226,11 @@ impl NotOfficeApp {
                     {
                         self.print_document();
                     }
-                    self.recent_menu_button(ui);
-                    // A narrow window has no room for this wide button next to the
-                    // zoom controls; the File menu always offers the command.
+                    // A narrow window has no room for these buttons next to the
+                    // zoom controls; the File menu always offers both commands.
+                    if ui.available_width() > 420.0 {
+                        self.recent_menu_button(ui);
+                    }
                     if ui.available_width() > 520.0
                         && ui
                         .add_enabled(
@@ -468,7 +471,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.open_new_blank_window();
-                ui.close_menu();
+                ui.close();
             }
             ui.separator();
             if ui
@@ -476,7 +479,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.open_document_in_new_window();
-                ui.close_menu();
+                ui.close();
             }
             let recents = self.recent_paths.clone();
             ui.separator();
@@ -493,7 +496,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.save_document_as(false);
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .add_enabled(
@@ -506,7 +509,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.save_legacy_layout();
-                ui.close_menu();
+                ui.close();
             }
             ui.separator();
             if ui
@@ -517,7 +520,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.export_text();
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .add_enabled(
@@ -534,7 +537,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.create_clean_copy();
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .add_enabled(
@@ -544,7 +547,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.export_csv();
-                ui.close_menu();
+                ui.close();
             }
             let can_export_pdf = cfg!(windows)
                 && self.print_receiver.is_none()
@@ -557,7 +560,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.export_pdf();
-                ui.close_menu();
+                ui.close();
             }
             let can_export_html = self.docx.is_some() || self.spreadsheet.is_some();
             if ui
@@ -568,7 +571,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.export_html();
-                ui.close_menu();
+                ui.close();
             }
         });
     }
@@ -586,7 +589,7 @@ impl NotOfficeApp {
                     };
                     if ui.selectable_label(self.theme == theme, label).clicked() {
                         self.set_theme(theme);
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             });
@@ -609,7 +612,7 @@ impl NotOfficeApp {
                             .clicked()
                         {
                             self.set_decimal_separator(separator);
-                            ui.close_menu();
+                            ui.close();
                         }
                     }
                 },
@@ -628,7 +631,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.undo();
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .add_enabled(
@@ -638,7 +641,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.redo();
-                ui.close_menu();
+                ui.close();
             }
             ui.separator();
             if ui
@@ -651,11 +654,11 @@ impl NotOfficeApp {
                 self.search_active = true;
                 self.search_focus_requested = true;
                 self.docx_focus_pending = false;
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .add_enabled(
-                    self.has_document() && self.pdf.is_none() && self.text.is_none(),
+                    self.has_document() && self.pdf.is_none() && self.legacy_doc.is_none(),
                     egui::Button::new(tr!("Заменить…", "Replace…")).shortcut_text("Ctrl+H"),
                 )
                 .clicked()
@@ -664,45 +667,49 @@ impl NotOfficeApp {
                 self.replace_open = true;
                 self.search_focus_requested = true;
                 self.docx_focus_pending = false;
-                ui.close_menu();
+                ui.close();
             }
             if ui
                 .add_enabled(
-                    self.docx.is_some() || self.text.is_some(),
+                    self.docx.is_some() || self.text.is_some() || self.spreadsheet.is_some(),
                     egui::Button::new(tr!("Выделить всё", "Select all")).shortcut_text("Ctrl+A"),
                 )
                 .clicked()
             {
                 if self.docx.is_some() {
-                    self.select_all_docx = true;
+                    self.select_all_docx();
+                } else if self.spreadsheet.is_some() {
+                    self.select_all_cells();
                 } else {
                     self.select_all_text = true;
                 }
-                ui.close_menu();
+                ui.close();
             }
             if self.legacy_doc.is_some() || self.spreadsheet.is_some() {
                 ui.separator();
-                if ui
-                    .button(tr!("Редактировать как DOCX…", "Edit as DOCX…"))
-                    .clicked()
+                if self.legacy_doc.is_some()
+                    && ui
+                        .button(tr!("Редактировать как DOCX…", "Edit as DOCX…"))
+                        .clicked()
                 {
                     self.request_legacy_edit();
-                    ui.close_menu();
+                    ui.close();
                 }
-                if ui
-                    .add_enabled(
-                        self.spreadsheet
-                            .as_ref()
-                            .is_some_and(|book| book.editor.is_none()),
-                        egui::Button::new(tr!(
-                            "Править значения как копию XLSX…",
-                            "Edit values as XLSX copy…"
-                        )),
-                    )
-                    .clicked()
+                if self.spreadsheet.is_some()
+                    && ui
+                        .add_enabled(
+                            self.spreadsheet
+                                .as_ref()
+                                .is_some_and(|book| book.editor.is_none()),
+                            egui::Button::new(tr!(
+                                "Править значения как копию XLSX…",
+                                "Edit values as XLSX copy…"
+                            )),
+                        )
+                        .clicked()
                 {
                     self.edit_workbook_copy();
-                    ui.close_menu();
+                    ui.close();
                 }
             }
         });
@@ -720,7 +727,7 @@ impl NotOfficeApp {
                 .clicked()
             {
                 self.open_path_in_new_window(path.clone());
-                ui.close_menu();
+                ui.close();
             }
         }
         if !recents.is_empty() {
@@ -734,14 +741,14 @@ impl NotOfficeApp {
             .clicked()
         {
             self.clear_recent_files();
-            ui.close_menu();
+            ui.close();
         }
         if ui
             .button(tr!("Открыть папку восстановления", "Open recovery folder"))
             .clicked()
         {
             self.open_recovery_folder();
-            ui.close_menu();
+            ui.close();
         }
         if ui
             .button(tr!(
@@ -751,7 +758,7 @@ impl NotOfficeApp {
             .clicked()
         {
             self.delete_recovery_folders();
-            ui.close_menu();
+            ui.close();
         }
     }
 
@@ -905,6 +912,8 @@ impl NotOfficeApp {
         }
         if let Some(document) = &self.text {
             let has_text = !document.text.is_empty();
+            let format = document.format;
+            let is_rtf = document.kind == liteoffice::text_document::TextKind::Rtf;
             if ui
                 .add_enabled(
                     has_text,
@@ -928,6 +937,17 @@ impl NotOfficeApp {
                     "TXT, MD и RTF не хранят шрифт. Кегль доступен для DOCX; для текста используйте масштаб.",
                     "TXT, MD and RTF do not store a font. Font size is available for DOCX; use zoom for text."
                 ));
+            if !is_rtf {
+                ui.label(
+                    RichText::new(format.encoding_name())
+                        .size(10.5)
+                        .color(theme::faint()),
+                )
+                .on_hover_text(tr!(
+                    "Кодировка файла; при сохранении остаётся прежней",
+                    "File encoding; kept when saving"
+                ));
+            }
         }
         if self.spreadsheet.is_some() {
             self.strip_sheet_controls(ui);
@@ -998,173 +1018,212 @@ impl NotOfficeApp {
     }
 
     fn strip_font_controls(&mut self, ui: &mut egui::Ui) {
-        let (shown_size, shown_format, has_selection) = match self.docx.as_ref() {
-            Some(package) => {
-                let shown = if self.select_all_docx {
-                    package.model.common_font_size()
-                } else {
-                    self.selected_fragment_id
-                        .and_then(|id| package.model.fragment(id))
-                        .and_then(|fragment| fragment.size_half_points())
-                };
-                (
-                    shown,
-                    if self.select_all_docx {
-                        package.model.common_run_format().unwrap_or_default()
-                    } else {
-                        self.selected_fragment_id
-                            .and_then(|id| package.model.fragment(id))
-                            .map(|fragment| fragment.format)
-                            .unwrap_or_default()
-                    },
-                    self.select_all_docx || self.selected_fragment_id.is_some(),
-                )
-            }
-            None => (None, Default::default(), false),
+        let Some(package) = self.docx.as_ref() else {
+            return;
         };
-        if !has_selection {
+        let target = self
+            .docx_selection
+            .and_then(|selection| selection.target(&package.model));
+        let everything = self.all_docx_selected();
+        ui.label(
+            RichText::new(tr!("Шрифт", "Font"))
+                .size(10.5)
+                .color(theme::faint()),
+        );
+        if let Some((start, end)) = target {
+            let (size, format) = package.model.range_format(start, end);
+            self.strip_size_control(ui, size);
+            let mut change = FormatChange::default();
+            for (on, label, hint, property) in [
+                (
+                    format.bold,
+                    RichText::new("B").strong(),
+                    tr!("Жирный", "Bold"),
+                    &mut change.bold,
+                ),
+                (
+                    format.italic,
+                    RichText::new("I").italics(),
+                    tr!("Курсив", "Italic"),
+                    &mut change.italic,
+                ),
+                (
+                    format.underline,
+                    RichText::new("U").underline(),
+                    tr!("Подчёркнутый", "Underline"),
+                    &mut change.underline,
+                ),
+                (
+                    format.strike,
+                    RichText::new("S").strikethrough(),
+                    tr!("Зачёркнутый", "Strikethrough"),
+                    &mut change.strike,
+                ),
+            ] {
+                if ui.selectable_label(on, label).on_hover_text(hint).clicked() {
+                    *property = Some(!on);
+                }
+            }
+            if change != FormatChange::default() {
+                self.format_docx_selection(change, false);
+                self.docx_refocus = true;
+            }
+        } else {
             self.font_input_id = None;
-            ui.label(
-                RichText::new(tr!("Шрифт", "Font"))
-                    .size(10.5)
-                    .color(theme::faint()),
-            );
+            self.finish_docx_size_edit(ui.ctx());
             ui.label(RichText::new("—").size(11.0).color(theme::faint()))
                 .on_hover_text(tr!(
-                    "Выделите текст в документе, чтобы изменить кегль",
-                    "Select text in the document to change its size"
+                    "Выделите текст или поставьте курсор в слово, чтобы изменить кегль",
+                    "Select text or put the caret in a word to change its size"
                 ));
-        } else {
-            let mut target = shown_size.unwrap_or(24);
-            let mut apply = None;
-            ui.label(
-                RichText::new(tr!("Шрифт", "Font"))
-                    .size(10.5)
-                    .color(theme::faint()),
-            );
-            if ui
-                .add(
-                    theme::IconButton::new(
-                        Icon::Minus,
-                        tr!("Уменьшить кегль", "Decrease font size"),
-                    )
-                    .small(),
-                )
-                .clicked()
-            {
-                apply = Some(target.saturating_sub(2).max(12));
-                target = target.saturating_sub(2).max(12);
-            }
-            let mut points = target as f32 / 2.0;
-            let input = ui.add(
-                egui::DragValue::new(&mut points)
-                    .range(6.0..=72.0)
-                    .speed(0.5)
-                    .suffix(" pt"),
-            );
-            self.font_input_id = Some(input.id);
-            if input.clicked() {
-                self.docx_focus_pending = false;
-            }
-            if input.changed() {
-                let half_points = (points * 2.0).round().clamp(12.0, 144.0) as u16;
-                apply = Some(half_points);
-            }
-            if ui
-                .add(
-                    theme::IconButton::new(
-                        Icon::Plus,
-                        tr!("Увеличить кегль", "Increase font size"),
-                    )
-                    .small(),
-                )
-                .clicked()
-            {
-                apply = Some(target.saturating_add(2).min(144));
-            }
-            if let Some(size) = apply {
-                self.change_font_size(size);
+        }
+        if self.docx_selection.is_some() {
+            for (label, hint, numbered) in [
+                ("•", tr!("Маркированный список", "Bulleted list"), false),
+                ("1.", tr!("Нумерованный список", "Numbered list"), true),
+            ] {
+                if ui
+                    .add(egui::Button::new(label).frame(false))
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    self.toggle_docx_list(numbered);
+                    self.docx_refocus = true;
+                }
             }
         }
-        if has_selection {
-            let mut next_format = shown_format;
-            let mut format_changed = false;
-            if ui
-                .selectable_label(shown_format.bold, RichText::new("B").strong())
-                .on_hover_text(tr!("Жирный", "Bold"))
-                .clicked()
-            {
-                next_format.bold = !next_format.bold;
-                format_changed = true;
-            }
-            if ui
-                .selectable_label(shown_format.italic, RichText::new("I").italics())
-                .on_hover_text(tr!("Курсив", "Italic"))
-                .clicked()
-            {
-                next_format.italic = !next_format.italic;
-                format_changed = true;
-            }
-            if ui
-                .selectable_label(shown_format.underline, RichText::new("U").underline())
-                .on_hover_text(tr!("Подчёркнутый", "Underline"))
-                .clicked()
-            {
-                next_format.underline = !next_format.underline;
-                format_changed = true;
-            }
-            if ui
-                .selectable_label(shown_format.strike, RichText::new("S").strikethrough())
-                .on_hover_text(tr!("Зачёркнутый", "Strikethrough"))
-                .clicked()
-            {
-                next_format.strike = !next_format.strike;
-                format_changed = true;
-            }
-            if format_changed {
-                self.change_docx_run_format(next_format);
-            }
-        }
-        if has_selection {
-            if ui
-                .add(egui::Button::new("•").frame(false))
-                .on_hover_text(tr!("Маркированный список", "Bulleted list"))
-                .clicked()
-            {
-                self.toggle_docx_list(false);
-            }
-            if ui
-                .add(egui::Button::new("1.").frame(false))
-                .on_hover_text(tr!("Нумерованный список", "Numbered list"))
-                .clicked()
-            {
-                self.toggle_docx_list(true);
-            }
-        }
-        if !self.select_all_docx
-            && ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(tr!("Выделить всё", "Select all"))
-                            .size(10.5)
-                            .color(theme::muted()),
-                    )
-                    .frame(false),
-                )
-                .on_hover_text(tr!(
-                    "Выделить все абзацы (Ctrl+A при фокусе на документе)",
-                    "Select every paragraph (Ctrl+A while the document has focus)"
-                ))
-                .clicked()
-        {
-            self.select_all_docx = true;
-        }
-        if self.select_all_docx {
+        if everything {
             ui.label(
                 RichText::new(tr!("весь текст", "all text"))
                     .size(10.5)
                     .color(theme::accent()),
             );
+        } else if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(tr!("Выделить всё", "Select all"))
+                        .size(10.5)
+                        .color(theme::muted()),
+                )
+                .frame(false),
+            )
+            .on_hover_text(tr!(
+                "Выделить все абзацы (Ctrl+A при фокусе на документе)",
+                "Select every paragraph (Ctrl+A while the document has focus)"
+            ))
+            .clicked()
+        {
+            self.select_all_docx();
+        }
+    }
+
+    /// Font size of the selection. Mixed sizes start from 12 pt.
+    fn strip_size_control(&mut self, ui: &mut egui::Ui, size: Option<u16>) {
+        let current = size.unwrap_or(24);
+        let mut apply = None;
+        if ui
+            .add(
+                theme::IconButton::new(Icon::Minus, tr!("Уменьшить кегль", "Decrease font size"))
+                    .small(),
+            )
+            .clicked()
+        {
+            apply = Some(current.saturating_sub(2).max(12.min(current)));
+            self.docx_refocus = true;
+        }
+        let shown = f32::from(current) / 2.0;
+        let mut points = shown;
+        // Typing "14" must not pass through 1 pt, so the value is taken on
+        // Enter or when the field loses focus.
+        let input = ui.add(
+            egui::DragValue::new(&mut points)
+                .range(6.0..=72.0)
+                // A larger size in the document is shown, not corrected.
+                .clamp_existing_to_range(false)
+                .speed(0.5)
+                .update_while_editing(false)
+                .suffix(" pt"),
+        );
+        self.font_input_id = Some(input.id);
+        if input.clicked() {
+            self.docx_focus_pending = false;
+        }
+        if input.has_focus() {
+            let text = ui.data(|data| data.get_temp::<String>(input.id));
+            if points != shown {
+                // The arrow keys change the size at once.
+                apply = Some((points * 2.0).round() as u16);
+                self.docx_size_edit = None;
+            } else if let Some(text) = text {
+                match self.docx_size_edit.as_mut() {
+                    Some(edit) => edit.typed = text,
+                    None => {
+                        self.docx_size_edit =
+                            self.docx_selection.map(|selection| crate::DocxSizeEdit {
+                                field: input.id,
+                                selection,
+                                first: text.clone(),
+                                typed: text,
+                            })
+                    }
+                }
+            }
+        } else if self.docx_size_edit.is_some() {
+            self.finish_docx_size_edit(ui.ctx());
+        } else if points != shown {
+            apply = Some((points * 2.0).round() as u16);
+        }
+        // Consumed: the document gets the focus in this frame and would put a
+        // line break in place of the selection.
+        if input.lost_focus()
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        {
+            self.docx_refocus = true;
+        }
+        if ui
+            .add(
+                theme::IconButton::new(Icon::Plus, tr!("Увеличить кегль", "Increase font size"))
+                    .small(),
+            )
+            .clicked()
+        {
+            apply = Some(current.saturating_add(2).min(144.max(current)));
+            self.docx_refocus = true;
+        }
+        if input.drag_started() {
+            self.size_drag_recorded = false;
+        }
+        if let Some(size) = apply {
+            // One drag is one undo step.
+            let continues = input.dragged() && self.size_drag_recorded;
+            let change = FormatChange {
+                size: Some(size),
+                ..Default::default()
+            };
+            self.format_docx_selection(change, continues);
+            self.size_drag_recorded = input.dragged();
+        }
+    }
+
+    /// The number typed into the size field belongs to the text that was
+    /// selected then. A click into the document takes the focus after the field
+    /// was drawn, and the caret may already be somewhere else.
+    fn finish_docx_size_edit(&mut self, ctx: &egui::Context) {
+        let Some(edit) = self.docx_size_edit.take() else {
+            return;
+        };
+        let latest = ctx.data_mut(|data| data.remove_temp::<String>(edit.field));
+        let typed = latest.unwrap_or(edit.typed);
+        // An untouched field may show a placeholder for mixed sizes.
+        if typed == edit.first || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            return;
+        }
+        if let Ok(points) = typed.trim().replace(',', ".").parse::<f32>() {
+            let change = FormatChange {
+                size: Some((points * 2.0).round().clamp(12.0, 144.0) as u16),
+                ..Default::default()
+            };
+            self.format_docx_range(edit.selection, change, false);
         }
     }
 
@@ -1176,7 +1235,7 @@ impl NotOfficeApp {
             .unwrap_or(tr!("Лист", "Sheet"));
         let names = book.sheet_names().map(str::to_owned).collect::<Vec<_>>();
         let previous = book.selected_sheet;
-        egui::ComboBox::from_id_source("document_sheet")
+        egui::ComboBox::from_id_salt("document_sheet")
             .selected_text(RichText::new(selected_name).size(11.5))
             .width(130.0)
             .show_ui(ui, |ui| {
@@ -1404,7 +1463,7 @@ impl NotOfficeApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr!("Изображения при печати", "Images when printing")).size(11.5).color(theme::muted()));
-                    egui::ComboBox::from_id_source("page_setup_scale")
+                    egui::ComboBox::from_id_salt("page_setup_scale")
                         .selected_text(match self.print_settings.image_scale {
                             liteoffice::print::ImageScale::OriginalSize => tr!("Оригинальный размер", "Original size"),
                             liteoffice::print::ImageScale::FitToWidth => tr!("По ширине", "Fit to width"),
@@ -1514,7 +1573,7 @@ impl NotOfficeApp {
                             )
                             .fill(theme::card())
                             .stroke(Stroke::new(1.0_f32, theme::line()))
-                            .rounding(egui::Rounding::same(6.0))
+                            .corner_radius(egui::CornerRadius::same(6))
                             .min_size(Vec2::new(0.0, 27.0)),
                         )
                         .on_hover_text(tr!(
@@ -1564,17 +1623,17 @@ impl NotOfficeApp {
             }
             if !recents.is_empty() {
                 ui.add_space(26.0);
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(theme::card())
                     .stroke(Stroke::new(1.0_f32, theme::line()))
-                    .rounding(egui::Rounding::same(9.0))
+                    .corner_radius(egui::CornerRadius::same(9))
                     .shadow(egui::epaint::Shadow {
-                        offset: egui::vec2(0.0, 4.0),
-                        blur: 16.0,
-                        spread: 0.0,
+                        offset: [0, 4],
+                        blur: 16,
+                        spread: 0,
                         color: egui::Color32::from_black_alpha(20),
                     })
-                    .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+                    .inner_margin(egui::Margin::symmetric(14, 12))
                     .show(ui, |ui| {
                         ui.set_width(420.0);
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {

@@ -27,6 +27,7 @@
 | Крейт | Лицензия | Примечание |
 |---|---|---|
 | `eframe` | MIT OR Apache-2.0 | GUI |
+| `skrifa` | MIT OR Apache-2.0 | чтение шрифтов (в `vendor/ab_glyph`) |
 | `rfd` | MIT | системные диалоги |
 | `quick-xml` | MIT | XML |
 | `zip` | MIT | ZIP |
@@ -66,7 +67,7 @@ Unicode-3.0, Unlicense, CC0, OFL-1.1, UFL-1.0. Тексты основных л�
 | Hack-Regular | Source Foundry / DejaVu / Bitstream Vera | MIT + public domain + Bitstream Vera | `licenses/Hack-Regular.txt` |
 | emoji-icon-font | egui project | MIT | `licenses/emoji-icon-font-MIT.txt` |
 
-Эти шрифты встроены в `epaint 0.28` (feature `default_fonts`) и попадают в
+Эти шрифты встроены в `epaint 0.33` (feature `default_fonts`) и попадают в
 Windows/Linux/macOS-бинарники. При распространении сохраняй `licenses/`.
 
 ## Системные компоненты

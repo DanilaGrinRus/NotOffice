@@ -127,6 +127,10 @@ impl WorkbookEditor {
             Ok(())
         };
         check_conflict()?;
+        // An empty cell with a colour or a font is content too.
+        let formatted = with_formatted_cells(sheets, &self.formats);
+        let original = sheets;
+        let sheets = formatted.as_slice();
         let parts = build_parts(sheets, &self.formats, &self.formulas)?;
         if parts
             .iter()
@@ -153,11 +157,17 @@ impl WorkbookEditor {
                 .map_err(|e| DocxError::UnsafeSave(format!("XLSX verification failed: {e}")))?;
             if reopened.sheets.len() != sheets.len()
                 || reopened.sheets.iter().zip(sheets).any(|(a, b)| {
-                    a.sheet_name != b.sheet_name
-                        || a.cells.len() != b.cells.len()
-                        || b.cells
+                    a.sheet_name != b.sheet_name || a.cells.len() != b.cells.len() || {
+                        let saved: std::collections::HashMap<_, _> = a
+                            .cells
                             .iter()
-                            .any(|c| a.cell_value(c.row, c.column) != c.value)
+                            .map(|cell| ((cell.row, cell.column), cell.value.as_str()))
+                            .collect();
+                        b.cells.iter().any(|cell| {
+                            saved.get(&(cell.row, cell.column)).copied()
+                                != Some(cell.value.as_str())
+                        })
+                    }
                 })
             {
                 return Err(DocxError::UnsafeSave(
@@ -186,11 +196,40 @@ impl WorkbookEditor {
         result?;
         self.fingerprint = Some(source_fingerprint(path)?);
         self.saved_path = Some(path.to_path_buf());
-        self.baseline = sheets.to_vec();
+        self.baseline = original.to_vec();
         self.saved_formats = self.formats.clone();
         self.saved_formulas = self.formulas.clone();
         Ok(())
     }
+}
+
+fn with_formatted_cells(
+    sheets: &[SpreadsheetModel],
+    formats: &BTreeMap<CellKey, CellFormat>,
+) -> Vec<SpreadsheetModel> {
+    let mut sheets = sheets.to_vec();
+    for (index, sheet) in sheets.iter_mut().enumerate() {
+        let present: std::collections::HashSet<_> = sheet
+            .cells
+            .iter()
+            .map(|cell| (cell.row, cell.column))
+            .collect();
+        let missing = formats
+            .iter()
+            .filter(|((sheet, ..), format)| *sheet == index && **format != CellFormat::default())
+            .map(|((_, row, column), _)| (*row, *column))
+            .filter(|cell| !present.contains(cell));
+        for (row, column) in missing {
+            sheet.row_count = sheet.row_count.max(row + 1);
+            sheet.column_count = sheet.column_count.max(column + 1);
+            sheet.cells.push(crate::xlsx::SpreadsheetCell {
+                row,
+                column,
+                value: String::new(),
+            });
+        }
+    }
+    sheets
 }
 
 fn escaped(value: &str) -> Result<String, DocxError> {
@@ -259,6 +298,9 @@ fn classify(value: &str) -> CellKind {
     CellKind::Text
 }
 
+/// Cells in all sheets of a saved workbook, formatted empty ones included.
+pub const MAX_CELLS: usize = 250_000;
+
 fn build_parts(
     sheets: &[SpreadsheetModel],
     formats: &BTreeMap<CellKey, CellFormat>,
@@ -266,7 +308,7 @@ fn build_parts(
 ) -> Result<Vec<(String, String)>, DocxError> {
     if sheets.is_empty()
         || sheets.len() > 64
-        || sheets.iter().map(|s| s.cells.len()).sum::<usize>() > 250_000
+        || sheets.iter().map(|s| s.cells.len()).sum::<usize>() > MAX_CELLS
     {
         return Err(DocxError::ResourceLimit(
             "export supports 1–64 sheets and up to 250000 cells".into(),
