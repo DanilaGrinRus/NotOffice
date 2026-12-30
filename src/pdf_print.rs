@@ -70,6 +70,7 @@ pub fn print_pdf_to(
     print_pdf_to_inner(snapshot, settings, output, false)
 }
 
+#[cfg(windows)]
 fn print_pdf_to_inner(
     snapshot: std::sync::Arc<Vec<u8>>,
     settings: PdfPrintSettings,

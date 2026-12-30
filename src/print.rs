@@ -185,6 +185,7 @@ pub enum PrintOutcome {
     Cancelled,
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn print_outcome_from_helper_output(output: &str) -> Result<PrintOutcome, String> {
     if output
         .lines()
