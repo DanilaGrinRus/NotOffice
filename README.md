@@ -66,14 +66,14 @@ NotOffice не является полной заменой Microsoft Office:
 - печатная вёрстка приблизительная;
 - презентации, OCR и облачная совместная работа не входят в версию 1.0.
 
-Подробнее: [STATUS_RU.md](STATUS_RU.md), [USER_GUIDE_RU.md](USER_GUIDE_RU.md) и [GPT_HANDOFF_RU.md](GPT_HANDOFF_RU.md).
+Подробнее: [STATUS_RU.md](STATUS_RU.md) и [USER_GUIDE_RU.md](USER_GUIDE_RU.md).
 
 ## Структура
 
 - `src/` — исходный код приложения и модулей форматов.
 - `tests/` — интеграционные тесты и fixtures.
 - `packaging/` — скрипты сборки Windows, Linux и macOS.
-- `docs/` — историческая и техническая документация.
+- `docs/` — требования, безопасное открытие документов и ранние списки изменений.
 - `licenses/` — тексты лицензий зависимостей и шрифтов.
 
 ## Лицензия

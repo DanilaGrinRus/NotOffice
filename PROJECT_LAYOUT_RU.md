@@ -24,13 +24,10 @@ C:\NotOffice\
 │   ├── licenses\                      # тексты лицензий и шрифтов
 │   ├── Cargo.toml, Cargo.lock, .gitignore
 │   ├── README_RELEASE_RU.md
-│   ├── GPT_HANDOFF_RU.md
 │   ├── PROJECT_LAYOUT_RU.md
 │   ├── PORTABILITY_RU.md
 │   ├── USER_GUIDE_RU.md
 │   ├── CHANGELOG_<version>_RU.md
-│   ├── RECOVERY_CHECK_RU.md
-│   ├── RC_MANUAL_REGRESSION_RU.md
 │   ├── NotOffice-<version>.exe
 │   ├── NotOffice-<version>-portable.zip (+ .sha256)
 │   ├── NotOffice-<version>-sources.zip (+ .sha256)
@@ -57,8 +54,8 @@ C:\NotOffice\
    их быть не должно; запускать удобнее корневой EXE, тогда runtime остаётся
    в корне проекта.
 5. **Документация разделена.** Пользовательские документы (README релиза,
-   GPT-handoff, layout, юзергайд, CHANGELOG, протоколы) — в корне папки
-   версии. История апстрима, roadmap, Phase 4, требования — в `docs/`.
+   layout, юзергайд, CHANGELOG) — в корне папки
+   версии. Требования и ранние списки изменений — в `docs/`.
 6. **Evidence — по типам проверок.** Скриншоты/PDF/логи не сваливаются в
    корень: `evidence/print-pdf`, `evidence/pdf-print`, `evidence/rc-manual`,
    `evidence/test-logs`.
