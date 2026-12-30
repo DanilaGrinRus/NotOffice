@@ -4335,6 +4335,12 @@ mod tests {
         assert_eq!(caret, at(1, 3));
         package.model.split_paragraph(at(2, 2));
         assert_eq!(package.model.paragraphs.len(), 3, "a guide is not divided");
+        // Nor after it was joined to plain text.
+        let mut joined = package.model.clone();
+        joined.join_paragraphs(1, 2).unwrap();
+        let end = joined.paragraphs[1].len_chars();
+        joined.split_paragraph(at(1, end - 1));
+        assert_eq!(joined.paragraphs.len(), 2);
         let xml = saved_xml(&mut package);
         assert_eq!(xml.matches("<w:ins ").count(), 1, "{xml}");
         assert_eq!(

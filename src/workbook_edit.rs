@@ -298,6 +298,9 @@ fn classify(value: &str) -> CellKind {
     CellKind::Text
 }
 
+/// Cells in all sheets of a saved workbook, formatted empty ones included.
+pub const MAX_CELLS: usize = 250_000;
+
 fn build_parts(
     sheets: &[SpreadsheetModel],
     formats: &BTreeMap<CellKey, CellFormat>,
@@ -305,7 +308,7 @@ fn build_parts(
 ) -> Result<Vec<(String, String)>, DocxError> {
     if sheets.is_empty()
         || sheets.len() > 64
-        || sheets.iter().map(|s| s.cells.len()).sum::<usize>() > 250_000
+        || sheets.iter().map(|s| s.cells.len()).sum::<usize>() > MAX_CELLS
     {
         return Err(DocxError::ResourceLimit(
             "export supports 1–64 sheets and up to 250000 cells".into(),

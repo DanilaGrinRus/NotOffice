@@ -1070,6 +1070,7 @@ impl NotOfficeApp {
             }
         } else {
             self.font_input_id = None;
+            self.finish_docx_size_edit(ui.ctx());
             ui.label(RichText::new("—").size(11.0).color(theme::faint()))
                 .on_hover_text(tr!(
                     "Выделите текст или поставьте курсор в слово, чтобы изменить кегль",
@@ -1127,7 +1128,7 @@ impl NotOfficeApp {
             )
             .clicked()
         {
-            apply = Some(current.saturating_sub(2).max(12));
+            apply = Some(current.saturating_sub(2).max(12.min(current)));
             self.docx_refocus = true;
         }
         let shown = f32::from(current) / 2.0;
@@ -1137,6 +1138,8 @@ impl NotOfficeApp {
         let input = ui.add(
             egui::DragValue::new(&mut points)
                 .range(6.0..=72.0)
+                // A larger size in the document is shown, not corrected.
+                .clamp_existing_to_range(false)
                 .speed(0.5)
                 .update_while_editing(false)
                 .suffix(" pt"),
@@ -1145,21 +1148,30 @@ impl NotOfficeApp {
         if input.clicked() {
             self.docx_focus_pending = false;
         }
-        // A click into the document takes the focus after this field was drawn;
-        // the number typed until then is still in egui's memory.
-        let escaped = ui.input(|input| input.key_pressed(egui::Key::Escape));
-        if !input.changed() && !input.has_focus() && self.size_target.is_some() && !escaped {
-            let typed = ui.data_mut(|data| data.remove_temp::<String>(input.id));
-            let typed = typed.and_then(|text| text.trim().replace(',', ".").parse().ok());
-            points = typed.unwrap_or(shown);
-        }
-        // The field also reports every typed digit as a change of its text.
-        if points != shown {
-            apply = Some((points * 2.0).round().clamp(12.0, 144.0) as u16);
-        } else if input.has_focus() {
-            self.size_target = self.docx_selection;
-        } else {
-            self.size_target = None;
+        if input.has_focus() {
+            let text = ui.data(|data| data.get_temp::<String>(input.id));
+            if points != shown {
+                // The arrow keys change the size at once.
+                apply = Some((points * 2.0).round() as u16);
+                self.docx_size_edit = None;
+            } else if let Some(text) = text {
+                match self.docx_size_edit.as_mut() {
+                    Some(edit) => edit.typed = text,
+                    None => {
+                        self.docx_size_edit =
+                            self.docx_selection.map(|selection| crate::DocxSizeEdit {
+                                field: input.id,
+                                selection,
+                                first: text.clone(),
+                                typed: text,
+                            })
+                    }
+                }
+            }
+        } else if self.docx_size_edit.is_some() {
+            self.finish_docx_size_edit(ui.ctx());
+        } else if points != shown {
+            apply = Some((points * 2.0).round() as u16);
         }
         // Consumed: the document gets the focus in this frame and would put a
         // line break in place of the selection.
@@ -1175,7 +1187,7 @@ impl NotOfficeApp {
             )
             .clicked()
         {
-            apply = Some(current.saturating_add(2).min(144));
+            apply = Some(current.saturating_add(2).min(144.max(current)));
             self.docx_refocus = true;
         }
         if input.drag_started() {
@@ -1190,6 +1202,28 @@ impl NotOfficeApp {
             };
             self.format_docx_selection(change, continues);
             self.size_drag_recorded = input.dragged();
+        }
+    }
+
+    /// The number typed into the size field belongs to the text that was
+    /// selected then. A click into the document takes the focus after the field
+    /// was drawn, and the caret may already be somewhere else.
+    fn finish_docx_size_edit(&mut self, ctx: &egui::Context) {
+        let Some(edit) = self.docx_size_edit.take() else {
+            return;
+        };
+        let latest = ctx.data_mut(|data| data.remove_temp::<String>(edit.field));
+        let typed = latest.unwrap_or(edit.typed);
+        // An untouched field may show a placeholder for mixed sizes.
+        if typed == edit.first || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            return;
+        }
+        if let Ok(points) = typed.trim().replace(',', ".").parse::<f32>() {
+            let change = FormatChange {
+                size: Some((points * 2.0).round().clamp(12.0, 144.0) as u16),
+                ..Default::default()
+            };
+            self.format_docx_range(edit.selection, change, false);
         }
     }
 

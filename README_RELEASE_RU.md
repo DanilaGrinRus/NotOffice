@@ -30,7 +30,7 @@
 
 ## Проверки
 
-fmt/check/test/clippy/release — PASS; 330 passed, 9 ignored.
+fmt/check/test/clippy/release — PASS; 338 passed, 9 ignored.
 Проверена одновременная запись четырьмя процессами. Открытие и экспорт в PDF проверены
 на реальном документе; полный ручной GUI-прогон и печать на бумаге — NOT VERIFIED.
 Подробности: STATUS_RU.md.

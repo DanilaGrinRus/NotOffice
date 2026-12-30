@@ -109,6 +109,14 @@ struct WorkbookSnapshot {
     highlights: liteoffice::spreadsheet_ui::CellHighlights,
 }
 
+/// The font size field from the moment it is entered.
+struct DocxSizeEdit {
+    field: egui::Id,
+    selection: DocxSelection,
+    first: String,
+    typed: String,
+}
+
 struct NotOfficeApp {
     text: Option<liteoffice::text_document::TextDocument>,
     text_fallback_open: bool,
@@ -183,9 +191,8 @@ struct NotOfficeApp {
     docx_typing: Option<DocPosition>,
     text_typing: Option<usize>,
     size_drag_recorded: bool,
-    /// Selection a font size is being typed for: a click into the document
-    /// ends the typing and moves the selection at the same time.
-    size_target: Option<DocxSelection>,
+    /// A number being typed into the font size field.
+    docx_size_edit: Option<DocxSizeEdit>,
     docx_editor_generation: u64,
     docx_focus_pending: bool,
     docx_view_clip_size: Option<egui::Vec2>,
@@ -315,7 +322,7 @@ impl Default for NotOfficeApp {
             docx_typing: None,
             text_typing: None,
             size_drag_recorded: false,
-            size_target: None,
+            docx_size_edit: None,
             docx_editor_generation: 0,
             docx_focus_pending: false,
             docx_view_clip_size: None,
@@ -437,7 +444,7 @@ impl NotOfficeApp {
                     .unwrap_or_default(),
             ),
             SearchTarget::DocxParagraph(index) => (
-                format!("DOCX paragraph {}", index + 1),
+                tfm!("Абзац {}", "Paragraph {}", index + 1),
                 self.docx
                     .as_ref()
                     .and_then(|package| package.model.paragraphs.get(index))
@@ -490,10 +497,12 @@ impl NotOfficeApp {
             .rev()
             .collect::<String>();
         let after = text[hit.bytes.end..].chars().take(32).collect::<String>();
-        format!(
+        let context = format!(
             "{label}: …{before}[{}]{after}…",
             matched.chars().take(64).collect::<String>()
-        )
+        );
+        // The status bar has a single line.
+        context.replace(['\n', '\r', '\t'], " ")
     }
 
     fn show_search_bar(&mut self, ui: &mut egui::Ui) {
@@ -545,7 +554,10 @@ impl NotOfficeApp {
             egui::TextEdit::singleline(&mut self.search_query)
                 .id(id)
                 .desired_width(190.0)
-                .hint_text(tr!("Поиск по документу", "Search this document")),
+                .hint_text(
+                    egui::RichText::new(tr!("Поиск по документу", "Search this document"))
+                        .color(ui_theme::faint()),
+                ),
         );
         self.search_input_id = Some(response.id);
         if self.search_focus_requested && ui.is_enabled() {
@@ -754,11 +766,11 @@ impl NotOfficeApp {
                 }
                 self.replacement_focus_requested = true;
             }
-            if !editable {
+            if !editable && !self.decision_pending() {
                 ui.label(
                     egui::RichText::new(tr!(
-                        "Замена доступна для DOCX и таблиц; этот формат только для чтения",
-                        "Replacement is available for DOCX and workbooks; this format is read-only"
+                        "Для замены сначала откройте документ на редактирование",
+                        "To replace text, open the document for editing first"
                     ))
                     .size(10.5)
                     .color(ui_theme::faint()),
@@ -1134,7 +1146,9 @@ impl NotOfficeApp {
             self.docx_focus_pending = false;
             self.search_active = true;
             self.replace_open = true;
-            self.search_focus_requested = true;
+            // With something to find, the replacement comes next.
+            self.search_focus_requested = self.search_query.is_empty();
+            self.replacement_focus_requested = !self.search_focus_requested;
         }
         let backwards = ctx.input(|input| input.modifiers.shift);
         let modifiers = if backwards {
@@ -1515,7 +1529,24 @@ impl NotOfficeApp {
                 let id = docx_editor_id(self.docx_editor_generation, paragraph.key);
                 ctx.memory(|memory| memory.has_focus(id))
             });
-        if !spans && !in_editor {
+        // Nothing has the focus after a click on an empty part of the toolbar:
+        // typing goes on in the document.
+        let resumes = !in_editor
+            && ctx.memory(|memory| memory.focused()).is_none()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input(|input| {
+                input.events.iter().any(|event| match event {
+                    egui::Event::Text(_) | egui::Event::Paste(_) => true,
+                    egui::Event::Key { key, pressed, .. } => {
+                        *pressed && !matches!(key, egui::Key::Tab | egui::Key::Escape)
+                    }
+                    _ => false,
+                })
+            });
+        if resumes {
+            self.docx_refocus = true;
+        }
+        if !spans && !in_editor && !resumes {
             return;
         }
         // One paragraph is edited by its own editor. What touches a paragraph
@@ -1643,7 +1674,17 @@ impl NotOfficeApp {
 
     /// Give the caret back to the document after a toolbar action or a jump.
     fn refocus_docx(&mut self, ctx: &egui::Context) {
-        if !std::mem::take(&mut self.docx_refocus) || self.decision_pending() {
+        if !self.docx_refocus {
+            return;
+        }
+        // Text fields drop the focus in the frame of a click elsewhere, so a
+        // toolbar button can give it back only in the next one.
+        if ctx.input(|input| input.pointer.any_click()) {
+            ctx.request_repaint();
+            return;
+        }
+        self.docx_refocus = false;
+        if self.decision_pending() {
             return;
         }
         let (Some(package), Some(selection)) = (self.docx.as_ref(), self.docx_selection) else {
@@ -2538,6 +2579,7 @@ impl NotOfficeApp {
     }
 
     fn finish_open(&mut self, path: &Path, description: &str) {
+        self.docx_size_edit = None;
         self.docx_typing = None;
         self.text_typing = None;
         if !self.text_fallback_open
@@ -2596,8 +2638,8 @@ impl NotOfficeApp {
         self.close_approved = false;
         self.remember_recent(path.to_path_buf());
         self.record_open_stage(tfm!(
-            "Открыто: {description}; активная модель заменена, интерфейс обновлён для {}",
-            "Open complete: {description}; active model replaced and UI updated for {}",
+            "Открыто: {description} — {}",
+            "Opened: {description} — {}",
             path.display()
         ));
     }
@@ -3026,23 +3068,39 @@ impl NotOfficeApp {
                 (!skip).then_some(text)
             })
             .collect();
+        let mut shifts = Vec::new();
         let is_wanted = |text: &String| {
             list_prefix(text)
                 .is_some_and(|(prefix, is_number)| !prefix.is_empty() && is_number == numbered)
         };
         let remove = texts.iter().flatten().all(is_wanted);
         let mut number = 0;
-        for (paragraph, text) in paragraphs.iter_mut().zip(texts) {
+        for (index, (paragraph, text)) in paragraphs.iter_mut().zip(texts).enumerate() {
             let Some(text) = text else { continue };
             let body = &text[list_prefix(&text).map_or(0, |(prefix, _)| prefix.len())..];
             number += 1;
-            paragraph.set_text(&if remove {
+            let new = if remove {
                 body.to_owned()
             } else if numbered {
                 format!("{number}. {body}")
             } else {
                 format!("• {body}")
-            });
+            };
+            shifts.push((
+                start.paragraph + index,
+                text.chars().count(),
+                new.chars().count(),
+            ));
+            paragraph.set_text(&new);
+        }
+        // The caret and the selection stay on the same letters.
+        if let Some(selection) = self.docx_selection.as_mut() {
+            for position in [&mut selection.anchor, &mut selection.head] {
+                let shift = shifts.iter().find(|shift| shift.0 == position.paragraph);
+                if let Some((_, old, new)) = shift {
+                    position.offset = (position.offset + new).saturating_sub(*old);
+                }
+            }
         }
         self.record_docx_edit(before);
         self.docx_typing = None;
@@ -3056,8 +3114,18 @@ impl NotOfficeApp {
     /// Format the selection, or the word at the caret. `continues` joins the
     /// change to the previous undo step.
     fn format_docx_selection(&mut self, change: FormatChange, continues: bool) {
-        let selection = self.size_target.take().or(self.docx_selection);
-        let (Some(package), Some(selection)) = (self.docx.as_mut(), selection) else {
+        if let Some(selection) = self.docx_selection {
+            self.format_docx_range(selection, change, continues);
+        }
+    }
+
+    fn format_docx_range(
+        &mut self,
+        selection: DocxSelection,
+        change: FormatChange,
+        continues: bool,
+    ) {
+        let Some(package) = self.docx.as_mut() else {
             return;
         };
         let Some((start, end)) = selection.target(&package.model) else {
@@ -4514,6 +4582,15 @@ impl NotOfficeApp {
         let (Some(path), Some(book)) = (&self.opened_path, self.spreadsheet.as_mut()) else {
             return;
         };
+        // A delimited file has only text: with a decimal comma its "1,5" is a
+        // number too, and Excel must get it as one.
+        let extension = path.extension().and_then(|extension| extension.to_str());
+        let delimited = extension.is_some_and(|extension| {
+            ["csv", "tsv", "tab"].contains(&extension.to_ascii_lowercase().as_str())
+        });
+        if delimited {
+            book.read_decimal_numbers();
+        }
         book.editor = Some(liteoffice::workbook_edit::WorkbookEditor::new(
             path.clone(),
             &book.sheets,
@@ -4997,6 +5074,13 @@ impl NotOfficeApp {
         self.apply_ctrl_wheel_document_zoom(ctx);
         self.shell_command_bar(ctx);
         self.shell_document_strip(ctx);
+        let notice = self
+            .spreadsheet
+            .as_mut()
+            .and_then(|book| book.notice.take());
+        if let Some(notice) = notice {
+            self.status = notice;
+        }
         if self
             .spreadsheet
             .as_mut()
@@ -5402,18 +5486,26 @@ impl NotOfficeApp {
                                                 ui.add_space(margin_right);
                                             });
                                             ui.add_space(margin_bottom);
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.weak(tfm!(
-                                                        "Страница {} из {}",
-                                                        "Page {} of {}",
-                                                        page_index + 1,
-                                                        page_count
-                                                    ));
-                                                },
-                                            );
                                         });
+                                    // Inside the bottom margin, so that the sheet
+                                    // keeps its paper size.
+                                    let sheet = page.response.rect;
+                                    let corner = sheet.right_bottom()
+                                        - egui::vec2(margin_right, margin_bottom / 2.0);
+                                    ui.painter().text(
+                                        corner,
+                                        egui::Align2::RIGHT_CENTER,
+                                        tfm!(
+                                            "Страница {} из {}",
+                                            "Page {} of {}",
+                                            page_index + 1,
+                                            page_count
+                                        ),
+                                        egui::FontId::proportional(
+                                            (12.0 * self.zoom).clamp(7.0, 20.0),
+                                        ),
+                                        egui::Color32::from_gray(130),
+                                    );
                                     let height = page.response.rect.height();
                                     ui.data_mut(|data| data.insert_temp(page_key, height));
                                 }

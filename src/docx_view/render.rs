@@ -129,6 +129,34 @@ fn shift_row(placed: &mut egui::epaint::text::PlacedRow, shifts: &[f32]) {
     row.visuals.mesh_bounds = row.visuals.mesh.calc_bounds();
 }
 
+/// egui underlines at the bottom of the line, which is far away from the text
+/// when the document has larger line spacing. Word stays below the baseline.
+fn raise_underlines(galley: Arc<egui::Galley>, pixels_per_point: f32) -> Arc<egui::Galley> {
+    let mut sections = galley.job.sections.iter();
+    if !sections.any(|section| section.format.underline != egui::Stroke::NONE) {
+        return galley;
+    }
+    let mut galley = Arc::unwrap_or_clone(galley);
+    for placed in &mut galley.rows {
+        let row = Arc::make_mut(&mut placed.row);
+        let glyphs = &row.glyphs;
+        let after_glyphs = row.visuals.glyph_vertex_range.end;
+        for vertex in &mut row.visuals.mesh.vertices[after_glyphs..] {
+            let index = glyphs.partition_point(|glyph| glyph.pos.x <= vertex.pos.x - 0.01);
+            let Some(glyph) = glyphs.get(index.saturating_sub(1)) else {
+                continue;
+            };
+            // A line through the text is above the baseline and stays there.
+            let distance = glyph.logical_rect().bottom() - glyph.pos.y;
+            let raise = distance - 0.12 * glyph.font_height;
+            if raise > 0.0 && vertex.pos.y > glyph.pos.y + 0.5 * distance {
+                vertex.pos.y -= (raise * pixels_per_point).round() / pixels_per_point;
+            }
+        }
+    }
+    Arc::new(galley)
+}
+
 /// Apply alignment, hanging indents and tab stops, which egui cannot combine
 /// with an indented first line.
 fn align_rows(
@@ -405,13 +433,14 @@ fn render_paragraph_contents(
             }
         }
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let pixels_per_point = ui.ctx().pixels_per_point();
         align_rows(
-            galley,
+            raise_underlines(galley, pixels_per_point),
             &geometry,
             source.alignment,
             first_line,
             &tabs,
-            ui.ctx().pixels_per_point(),
+            pixels_per_point,
         )
     };
 
@@ -596,7 +625,7 @@ pub(crate) fn render_table_row(
     );
     let row_height = estimated_table_row_height(row, model, &column_widths, options.zoom);
     let page_content_width = options.content_width;
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         for (cell_index, cell_width) in column_widths.iter().enumerate() {
             let cell = row.cells.get(cell_index).map(Vec::as_slice).unwrap_or(&[]);
             ui.allocate_ui_with_layout(

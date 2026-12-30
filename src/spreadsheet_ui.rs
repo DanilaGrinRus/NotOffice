@@ -21,6 +21,8 @@ pub struct SpreadsheetDocument {
     pub range_paste_requested: bool,
     pub selection: TableSelection,
     size_edit: Option<SizeEdit>,
+    /// A message for the status bar.
+    pub notice: Option<String>,
     pub range_drag_start: Option<(usize, usize)>,
     pub last_fill: Option<(usize, usize, usize, usize, usize)>,
     pub horizontal_offset: f32,
@@ -158,7 +160,8 @@ impl SpreadsheetDocument {
         }
         for (row_offset, values) in grid.cells.iter().enumerate() {
             for (column_offset, value) in values.iter().enumerate() {
-                self.set_cell_text(row + row_offset, column + column_offset, value.clone());
+                let value = self.literal_input(value.clone());
+                self.set_cell_text(row + row_offset, column + column_offset, value);
             }
         }
         self.paste_highlight = Some((
@@ -684,7 +687,22 @@ impl SpreadsheetDocument {
     /// Change the look of the selected cells. Values and formulas stay.
     fn format_selection(&mut self, change: impl Fn(&mut crate::workbook_edit::CellFormat)) -> bool {
         let cells = self.selected_cells();
-        let Some(editor) = self.editor.as_mut().filter(|_| !cells.is_empty()) else {
+        if self.editor.is_none() || cells.is_empty() {
+            return false;
+        }
+        let mut sample = crate::workbook_edit::CellFormat::default();
+        change(&mut sample);
+        if sample != Default::default() && !self.can_keep_formats(&cells) {
+            self.notice = Some(
+                tr!(
+                    "Выделено слишком много ячеек: книга сохраняет до 250 000 заполненных или оформленных",
+                    "Too many cells selected: a workbook keeps up to 250,000 filled or formatted ones"
+                )
+                .into(),
+            );
+            return false;
+        }
+        let Some(editor) = self.editor.as_mut() else {
             return false;
         };
         for (row, column) in cells {
@@ -720,8 +738,40 @@ impl SpreadsheetDocument {
         changed
     }
 
+    /// Whether the workbook can still be saved with formats in these cells.
+    fn can_keep_formats(&self, cells: &[(usize, usize)]) -> bool {
+        let limit = crate::workbook_edit::MAX_CELLS;
+        let filled: usize = self.sheets.iter().map(|sheet| sheet.cells.len()).sum();
+        if filled + self.formats.len() + cells.len() <= limit {
+            return true;
+        }
+        let mut kept: std::collections::HashSet<_> = self.formats.keys().copied().collect();
+        for (index, sheet) in self.sheets.iter().enumerate() {
+            kept.extend(
+                sheet
+                    .cells
+                    .iter()
+                    .map(|cell| (index, cell.row, cell.column)),
+            );
+        }
+        let selected = cells
+            .iter()
+            .map(|cell| (self.selected_sheet, cell.0, cell.1));
+        kept.extend(selected);
+        kept.len() <= limit
+    }
+
     pub fn set_selection_fill(&mut self, fill: Option<[u8; 3]>) -> bool {
         self.format_selection(|format| format.fill = fill)
+    }
+
+    /// Store the numbers of an imported text table the way typed ones are.
+    pub fn read_decimal_numbers(&mut self) {
+        let mut sheets = std::mem::take(&mut self.sheets);
+        for cell in sheets.iter_mut().flat_map(|sheet| &mut sheet.cells) {
+            cell.value = self.literal_input(std::mem::take(&mut cell.value));
+        }
+        self.sheets = sheets;
     }
 
     /// Text typed by the user as it is stored. With a decimal comma, "2,5" is
@@ -1013,7 +1063,10 @@ impl SpreadsheetDocument {
                                 .id(value_id)
                                 .desired_width(300.0)
                                 .text_color(egui::Color32::from_rgb(48, 52, 56))
-                                .hint_text(tr!("Значение ячейки", "Cell value"))
+                                .hint_text(
+                                    egui::RichText::new(tr!("Значение ячейки", "Cell value"))
+                                        .color(egui::Color32::from_gray(135)),
+                                )
                                 .char_limit(32767),
                         )
                     })
@@ -1059,7 +1112,7 @@ impl SpreadsheetDocument {
                 egui::TextEdit::singleline(&mut self.formula_input)
                     .id_salt(formula_id)
                     .desired_width(190.0)
-                    .hint_text("=A1+B1"),
+                    .hint_text(egui::RichText::new("=A1+B1").color(egui::Color32::from_gray(135))),
             );
             let formula = if let Some(message) = self.formula_message.clone() {
                 formula.on_hover_text(message)

@@ -1941,3 +1941,219 @@ fn a_size_typed_before_clicking_another_cell_goes_to_the_old_selection() {
         assert_eq!(sizes, expected, "escape {escape}");
     }
 }
+
+#[test]
+fn typing_goes_on_in_the_document_after_toolbar_clicks() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut screen = two_paragraph_screen(folder.path());
+    let first = screen.find("Первый абзац");
+    screen.click(first.right_center() - egui::vec2(1.0, 0.0));
+    screen.key(egui::Key::End, Default::default());
+    screen.key(egui::Key::Home, egui::Modifiers::SHIFT);
+    for button in ["B", "U", "Шрифт"] {
+        let place = screen.find(button).center();
+        screen.click(place);
+        assert_eq!(screen.selected_text(), "Первый абзац", "{button}");
+    }
+    screen.key(egui::Key::End, Default::default());
+    screen.type_text("!");
+    let label = screen.find("Шрифт").center();
+    screen.click(label);
+    screen.key(egui::Key::Enter, Default::default());
+    screen.type_text("Новый");
+    let bullet = screen.find("•").center();
+    screen.click(bullet);
+    screen.type_text(" пункт");
+    let texts: Vec<_> = screen.model().paragraphs.iter().map(|p| p.text()).collect();
+    assert_eq!(
+        texts,
+        ["Первый абзац!", "• Новый пункт", "", "Второй крупный", "Ячейка"]
+    );
+    assert!(screen.model().paragraphs[0].fragments[0].format.bold);
+}
+
+#[test]
+fn replacing_after_a_search_types_into_the_replacement() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut screen = two_paragraph_screen(folder.path());
+    screen.key(egui::Key::F, COMMAND);
+    screen.type_text("абзац");
+    screen.key(egui::Key::H, COMMAND);
+    screen.type_text("раздел");
+    let all = screen.find("Заменить всё").center();
+    screen.click(all);
+    assert_eq!(screen.model().paragraphs[0].text(), "Первый раздел");
+    assert_eq!(screen.app.search_query, "абзац");
+}
+
+#[test]
+fn table_cells_of_one_row_are_level_and_underlines_stay_near_the_text() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("look.docx");
+    let cell = "<w:tc><w:p><w:r><w:t>Я</w:t></w:r></w:p></w:tc>".repeat(4);
+    let look = r#"<w:p><w:pPr><w:spacing w:line="720" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t>Черта</w:t></w:r></w:p>"#;
+    write_docx_xml_fixture(
+        &path,
+        &format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{look}<w:tbl><w:tr>{cell}</w:tr></w:tbl></w:body></w:document>"#
+        ),
+    );
+    let mut screen = Screen::open(&path);
+    screen.frame(vec![]);
+    let hits: Vec<_> = {
+        let output = screen.frame(vec![]);
+        fn texts<'a>(shape: &'a egui::Shape, found: &mut Vec<&'a egui::epaint::TextShape>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, found)),
+                egui::Shape::Text(text) => found.push(text),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        output.shapes.iter().for_each(|shape| texts(&shape.shape, &mut found));
+        let line = found.iter().find(|text| text.galley.job.text == "Черта").unwrap();
+        let row = &line.galley.rows[0];
+        let lines = &row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.end..];
+        let lowest = lines.iter().map(|vertex| vertex.pos.y).fold(0.0, f32::max);
+        let below = lowest - row.glyphs[0].pos.y;
+        assert!(!lines.is_empty() && (0.0..5.0).contains(&below), "{below}");
+        found
+            .iter()
+            .filter(|text| text.galley.job.text == "Я")
+            .map(|text| text.pos.y)
+            .collect()
+    };
+    assert_eq!(hits.len(), 4);
+    assert!(hits.iter().all(|y| *y == hits[0]), "{hits:?}");
+}
+
+#[test]
+fn decimal_commas_of_a_text_table_become_numbers_in_the_workbook() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("prices.csv");
+    std::fs::write(&path, "Товар;Цена\nА;1,5\nБ;-0,25\nВ;1,2,3\n").unwrap();
+    let mut screen = Screen::open(&path);
+    screen.app.edit_workbook_copy();
+    assert!(!screen.app.can_undo());
+    screen.app.spreadsheet.as_mut().unwrap().selected_cell = Some((0, 2));
+    screen.app.paste_range_text("2,5\t007\n").unwrap();
+    let copy = folder.path().join("prices.xlsx");
+    assert!(screen.app.save_document_to(copy.clone()));
+    let mut archive = zip::ZipArchive::new(File::open(copy).unwrap()).unwrap();
+    let mut xml = String::new();
+    let mut sheet = archive.by_name("xl/worksheets/sheet1.xml").unwrap();
+    std::io::Read::read_to_string(&mut sheet, &mut xml).unwrap();
+    for number in ["<v>1.5</v>", "<v>-0.25</v>", "<v>2.5</v>"] {
+        assert!(xml.contains(number), "{number}");
+    }
+    for text in [">1,2,3<", ">007<"] {
+        assert!(xml.contains(text), "{text}");
+    }
+}
+
+fn sized_screen(folder: &Path) -> Screen {
+    let path = folder.join("sizes.docx");
+    let paragraph = |size: u16, text: &str| {
+        format!(r#"<w:p><w:r><w:rPr><w:sz w:val="{size}"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#)
+    };
+    let body = [
+        paragraph(160, "Огромный"),
+        paragraph(28, "Средний"),
+        paragraph(10, "Крошечный"),
+        "<w:p/>".into(),
+    ];
+    write_docx_xml_fixture(
+        &path,
+        &format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{}</w:body></w:document>"#,
+            body.concat()
+        ),
+    );
+    Screen::open(&path)
+}
+
+fn sizes(screen: &Screen) -> Vec<Option<u16>> {
+    let paragraphs = screen.model().paragraphs.iter();
+    paragraphs
+        .filter_map(|paragraph| paragraph.fragments.first())
+        .map(|fragment| fragment.font_size_half_points)
+        .collect()
+}
+
+#[test]
+fn looking_at_unusual_sizes_never_changes_them() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut screen = sized_screen(folder.path());
+    for text in ["Крошечный", "Огромный"] {
+        let place = screen.find(text).center();
+        screen.click(place);
+    }
+    assert!(!screen.app.is_dirty());
+    assert_eq!(sizes(&screen)[..3], [Some(160), Some(28), Some(10)]);
+    // A visit to the field with mixed sizes selected.
+    screen.app.select_all_docx();
+    let field = screen.find("12.0 pt").center();
+    screen.click(field);
+    let middle = screen.find("Средний").center();
+    screen.click(middle);
+    assert!(!screen.app.is_dirty());
+}
+
+#[test]
+fn a_typed_size_always_goes_to_the_text_selected_before() {
+    let folder = tempfile::tempdir().unwrap();
+    for (typed, next) in [("12", "Средний"), ("14", "Средний"), ("20", "")] {
+        let mut screen = sized_screen(folder.path());
+        screen.app.select_all_docx();
+        let field = screen.find("12.0 pt").center();
+        screen.click(field);
+        screen.key(egui::Key::A, COMMAND);
+        screen.type_text(typed);
+        let below = screen.find("Крошечный").left_bottom() + egui::vec2(3.0, 14.0);
+        let place = if next.is_empty() {
+            below
+        } else {
+            screen.find(next).center()
+        };
+        screen.click(place);
+        screen.frame(vec![]);
+        let size = typed.parse::<u16>().unwrap() * 2;
+        assert_eq!(sizes(&screen)[..3], [Some(size); 3], "{typed} {next}");
+        assert_eq!(screen.app.undo_stack.len(), 1);
+    }
+}
+
+#[test]
+fn formats_that_could_not_be_saved_are_refused() {
+    let mut screen = sheet_screen(10_000);
+    let book = screen.app.spreadsheet.as_mut().unwrap();
+    book.sheets[0].column_count = 30;
+    book.select_all();
+    assert!(!book.set_selection_fill(Some([1, 2, 3])));
+    assert!(book.formats.is_empty());
+    screen.frame(vec![]);
+    assert!(screen.app.status.contains("250 000"), "{}", screen.app.status);
+}
+
+#[test]
+fn a_sheet_on_screen_keeps_the_paper_size() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut screen = two_paragraph_screen(folder.path());
+    for zoom in [0.5, 1.0] {
+        screen.app.zoom = zoom;
+        screen.frame(vec![]);
+        let settings = screen.app.print_settings.sanitized();
+        let expected = settings.page_size_mm().1 * PIXELS_PER_POINT * 72.0 / 25.4 * zoom;
+        let output = screen.frame(vec![]);
+        fn tallest(shape: &egui::Shape) -> f32 {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().map(tallest).fold(0.0, f32::max),
+                egui::Shape::Rect(rect) if rect.fill == ui_theme::page() => rect.rect.height(),
+                _ => 0.0,
+            }
+        }
+        let drawn = output.shapes.iter().map(|shape| tallest(&shape.shape));
+        let height = drawn.fold(0.0, f32::max);
+        assert!((height - expected).abs() < 3.0, "{zoom}: {height} {expected}");
+    }
+}

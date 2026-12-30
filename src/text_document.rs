@@ -87,7 +87,7 @@ impl TextFormat {
         let cyrillic = |c: char| ('А'..='я').contains(&c) || matches!(c, 'Ё' | 'ё');
         // Pairs that occur in real words: the second letter is lower case, or
         // both are capitals.
-        let words = |encoding: &'static encoding_rs::Encoding| {
+        let words = |encoding: &'static encoding_rs::Encoding, bytes: &[u8]| {
             let text = encoding.decode_without_bom_handling(bytes).0;
             let next = text.chars().skip(1);
             text.chars()
@@ -99,6 +99,19 @@ impl TextFormat {
                 })
                 .count()
         };
+        // Horizontal lines of a DOS table: "ННН" and "ДДД" on a Windows page.
+        let frames = bytes
+            .windows(3)
+            .filter(|run| run == &[0xc4; 3] || run == &[0xcd; 3])
+            .count();
+        // With such lines, the other parts of the frame are no letters either.
+        let unframed: Vec<u8> = bytes
+            .iter()
+            .map(|byte| match byte {
+                0xb0..=0xdf if frames > 0 => b' ',
+                byte => *byte,
+            })
+            .collect();
         // A dash or a number sign standing alone and a quote closing a word are
         // Windows typography; the DOS page has letters and lines there.
         let before = |index: usize| index.checked_sub(1).map_or(b' ', |at| bytes[at]);
@@ -110,11 +123,12 @@ impl TextFormat {
                 0x96 | 0x97 | 0xb9 | 0x85 => {
                     before(*index) == b' ' && !after(*index).is_ascii_graphic()
                 }
-                0xbb => before(*index) >= 0xc0,
+                0xbb => frames == 0 && before(*index) >= 0xc0,
                 _ => false,
             })
             .count();
-        let (windows, dos) = (words(WINDOWS_1251) + 2 * signs, words(IBM866));
+        let windows = words(WINDOWS_1251, &unframed) + 2 * signs;
+        let dos = words(IBM866, bytes) + frames;
         let accented = bytes
             .windows(2)
             .filter(|pair| {
@@ -571,6 +585,8 @@ fn decode_rtf(bytes: &[u8]) -> Result<String, DocxError> {
                         b'~' => "\u{a0}",
                         b'_' => "\u{2011}",
                         b'-' => "\u{ad}",
+                        // The same as a paragraph mark.
+                        b'\r' | b'\n' => "\n",
                         _ => "",
                     };
                     if !value.is_empty() {
@@ -651,7 +667,18 @@ fn decode_rtf(bytes: &[u8]) -> Result<String, DocxError> {
                             .ok_or_else(invalid)?;
                     }
                     "par" | "line" => emit(&mut out, state, &mut fallback, "\n"),
-                    "tab" => emit(&mut out, state, &mut fallback, "\t"),
+                    "page" | "sect" | "row" | "nestrow" => {
+                        emit(&mut out, state, &mut fallback, "\n")
+                    }
+                    "tab" | "cell" | "nestcell" => emit(&mut out, state, &mut fallback, "\t"),
+                    "emdash" => emit(&mut out, state, &mut fallback, "—"),
+                    "endash" => emit(&mut out, state, &mut fallback, "–"),
+                    "lquote" => emit(&mut out, state, &mut fallback, "‘"),
+                    "rquote" => emit(&mut out, state, &mut fallback, "’"),
+                    "ldblquote" => emit(&mut out, state, &mut fallback, "“"),
+                    "rdblquote" => emit(&mut out, state, &mut fallback, "”"),
+                    "bullet" => emit(&mut out, state, &mut fallback, "•"),
+                    "emspace" | "enspace" | "qmspace" => emit(&mut out, state, &mut fallback, " "),
                     _ => {}
                 }
             }
@@ -778,6 +805,21 @@ mod tests {
 
         // Western text, and Russian text with more signs than letters.
         let named = |bytes: &[u8]| TextFormat::detect(bytes).encoding_name();
+        for table in [
+            "╔═══════╦══════╗\r\n║ Товар ║ Цена ║\r\n╚═══════╩══════╝",
+            "├───┼───┤\r\n│ 1 │ 2 │\r\n├───┼───┤",
+        ] {
+            assert_eq!(
+                named(&encoding_rs::IBM866.encode(table).0),
+                "CP866",
+                "{table}"
+            );
+        }
+        let shout = "УРАННН! Привет всем, это обычный текст";
+        assert_eq!(
+            named(&encoding_rs::WINDOWS_1251.encode(shout).0),
+            "windows-1251"
+        );
         assert_eq!(
             named(&encoding_rs::WINDOWS_1252.encode("Un café crème, déjà vu").0),
             "windows-1252"
@@ -814,6 +856,11 @@ mod tests {
         // Word lists Cyrillic variants in the font table of every document.
         let western = br"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fcharset0 Times;}{\f7\fcharset204 Times Cyr;}}caf\'e9 {\f7 \'e4\'e0} \'e9}";
         assert_eq!(decode_rtf(western).unwrap(), "café да é");
+        let signs = b"{\\rtf1 He said \\ldblquote yes\\rdblquote \\emdash it\\rquote s 5\\endash 6\\\na\\cell b\\cell\\row}";
+        assert_eq!(
+            decode_rtf(signs).unwrap(),
+            "He said “yes”—it’s 5–6\na\tb\t\n"
+        );
     }
 
     #[test]

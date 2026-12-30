@@ -169,9 +169,7 @@ fn opening_second_docx_replaces_active_model_and_records_each_stage() {
         .open_diagnostics
         .iter()
         .any(|entry| entry.contains("заменяем активную модель")));
-    assert!(app
-        .status
-        .contains("активная модель заменена, интерфейс обновлён"));
+    assert!(app.status.starts_with("Открыто: "));
 }
 
 #[test]
@@ -790,7 +788,8 @@ fn ctrl_h_replace_enter_escape_and_toolbar_undo_focus_are_guarded() {
         });
     });
     assert!(app.replace_open);
-    assert_eq!(ctx.memory(|m| m.focused()), app.search_input_id);
+    // The query is there already, so the replacement gets the keyboard.
+    assert_eq!(ctx.memory(|m| m.focused()), app.replacement_input_id);
     let id = app.replacement_input_id.unwrap();
     ctx.memory_mut(|m| m.request_focus(id));
     let _ = ctx.run(search_key(egui::Key::Enter, egui::Modifiers::NONE), |ctx| {

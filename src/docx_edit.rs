@@ -30,6 +30,7 @@ impl Paragraph {
             self.origin.size = next.origin.size;
             self.origin.format = next.origin.format;
         }
+        self.origin.solid |= next.origin.solid;
         self.origin.heads.extend(next.origin.heads);
         self.fragments.extend(next.fragments);
     }
