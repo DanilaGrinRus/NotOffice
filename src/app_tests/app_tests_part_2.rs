@@ -1793,3 +1793,105 @@ fn images_follow_paragraph_edits_and_undo() {
     screen.app.undo();
     assert_eq!(place(&screen), before);
 }
+
+#[test]
+fn typing_in_a_cell_and_another_edit_undo_in_order() {
+    let mut screen = sheet_screen(3);
+    let original = screen.app.workbook_snapshot();
+    let cell = screen.find("21").center();
+    screen.click(cell);
+    screen.type_text("7");
+    assert!(screen.app.workbook_edit_before.is_some(), "the cell is open");
+    let before = screen.app.workbook_snapshot();
+    let book = screen.app.spreadsheet.as_mut().unwrap();
+    assert!(book.insert_row_after_selected());
+    screen.app.record_workbook_edit(before.clone());
+    screen.app.undo();
+    assert!(screen.app.workbook_snapshot() == before, "typed value is back");
+    screen.app.undo();
+    assert!(screen.app.workbook_snapshot() == original, "original is back");
+}
+
+#[test]
+fn thousands_of_paragraphs_are_joined_and_pasted_quickly() {
+    let lines = "строка\n".repeat(20_000);
+    let mut model = formatted_paragraph("<w:p><w:r><w:t>Начало конец</w:t></w:r></w:p>");
+    let started = std::time::Instant::now();
+    let at = |paragraph, offset| DocPosition { paragraph, offset };
+    assert_eq!(model.insert_paragraphs(at(0, 7), at(0, 7), &lines), at(20_000, 0));
+    assert_eq!(model.paragraphs[0].text(), "Начало строка");
+    assert_eq!(model.paragraphs[20_000].text(), "конец");
+    assert_eq!(model.replace_range(at(0, 7), at(20_000, 0), ""), at(0, 7));
+    assert_eq!(model.paragraphs.len(), 1);
+    assert_eq!(model.paragraphs[0].text(), "Начало конец");
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+#[test]
+fn numbers_typed_into_other_fields_never_replace_the_document() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut screen = two_paragraph_screen(folder.path());
+    let before = screen.model().clone();
+    screen.app.select_all_docx();
+    let zoom = screen.find("100%").center();
+    screen.click(zoom);
+    screen.key(egui::Key::A, COMMAND);
+    screen.type_text("150");
+    screen.key(egui::Key::Backspace, Default::default());
+    screen.key(egui::Key::Enter, Default::default());
+    assert!(*screen.model() == before);
+    assert!(screen.app.undo_stack.is_empty());
+}
+
+#[test]
+fn formats_of_empty_cells_are_saved() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("colours.xlsx");
+    let mut screen = sheet_screen(2);
+    let book = screen.app.spreadsheet.as_mut().unwrap();
+    book.selected_cell = Some((5, 3));
+    assert!(book.set_selection_fill(Some([10, 20, 30])));
+    book.selected_cell = None;
+    book.selection.range_start = Some((0, 0));
+    book.selection.range_end = Some((0, 1));
+    assert!(book.set_selection_fill(Some([1, 2, 3])));
+    assert!(book.clear_selected_range());
+    assert!(screen.app.save_document_to(path.clone()), "{}", screen.app.status);
+    assert!(!screen.app.is_dirty());
+    let saved = XlsxPackage::open(&path).unwrap();
+    assert_eq!(saved.formats[&(0, 5, 3)].fill, Some([10, 20, 30]));
+    assert_eq!(saved.formats[&(0, 0, 1)].fill, Some([1, 2, 3]));
+    assert_eq!(saved.model.cell_value(1, 0), "10");
+    assert_eq!(saved.model.cell_value(0, 0), "");
+}
+
+#[test]
+fn an_idle_window_does_not_redraw_itself() {
+    let folder = tempfile::tempdir().unwrap();
+    let text = folder.path().join("note.txt");
+    std::fs::write(&text, "Заметка").unwrap();
+    let screens = [
+        two_paragraph_screen(folder.path()),
+        Screen::open(&text),
+        sheet_screen(300),
+    ];
+    for (index, mut screen) in screens.into_iter().enumerate() {
+        for _ in 0..20 {
+            screen.frame(vec![]);
+        }
+        let immediate = (0..20)
+            .filter(|_| {
+                let output = screen.frame(vec![]);
+                output.viewport_output[&egui::ViewportId::ROOT]
+                    .repaint_delay
+                    .is_zero()
+            })
+            .count();
+        // A blinking caret asks for a few frames of its own.
+        assert!(
+            immediate < 10,
+            "{index}: {immediate} {:?}",
+            screen.ctx.repaint_causes()
+        );
+    }
+}

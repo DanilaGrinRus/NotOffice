@@ -690,6 +690,7 @@ mod tests {
                         font_size_half_points: Some(24),
                         format: Default::default(),
                         style: Default::default(),
+                        look: None,
                     }],
                     ..Default::default()
                 },
@@ -701,6 +702,7 @@ mod tests {
                         font_size_half_points: None,
                         format: Default::default(),
                         style: Default::default(),
+                        look: None,
                     }],
                     ..Default::default()
                 },
@@ -800,6 +802,7 @@ mod tests {
                     font_size_half_points: None,
                     format: Default::default(),
                     style: Default::default(),
+                    look: None,
                 }],
                 ..Default::default()
             }],

@@ -15,6 +15,7 @@ fn paragraph(text: &str) -> Paragraph {
             font_size_half_points: None,
             format: Default::default(),
             style: Default::default(),
+            look: None,
         }],
         ..Paragraph::default()
     }

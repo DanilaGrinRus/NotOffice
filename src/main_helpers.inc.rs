@@ -684,7 +684,7 @@ fn spreadsheet_print_blocks(
 }
 
 fn install_windows_fonts(ctx: &egui::Context) {
-    let root = std::path::Path::new(r"C:\Windows\Fonts");
+    let root = system_fonts();
     let mut defs = egui::FontDefinitions::default();
     let load = |defs: &mut egui::FontDefinitions, name: &str, filename: &str| {
         let loaded = std::fs::read(root.join(filename)).is_ok_and(|bytes| {

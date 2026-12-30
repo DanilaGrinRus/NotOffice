@@ -127,6 +127,10 @@ impl WorkbookEditor {
             Ok(())
         };
         check_conflict()?;
+        // An empty cell with a colour or a font is content too.
+        let formatted = with_formatted_cells(sheets, &self.formats);
+        let original = sheets;
+        let sheets = formatted.as_slice();
         let parts = build_parts(sheets, &self.formats, &self.formulas)?;
         if parts
             .iter()
@@ -192,11 +196,40 @@ impl WorkbookEditor {
         result?;
         self.fingerprint = Some(source_fingerprint(path)?);
         self.saved_path = Some(path.to_path_buf());
-        self.baseline = sheets.to_vec();
+        self.baseline = original.to_vec();
         self.saved_formats = self.formats.clone();
         self.saved_formulas = self.formulas.clone();
         Ok(())
     }
+}
+
+fn with_formatted_cells(
+    sheets: &[SpreadsheetModel],
+    formats: &BTreeMap<CellKey, CellFormat>,
+) -> Vec<SpreadsheetModel> {
+    let mut sheets = sheets.to_vec();
+    for (index, sheet) in sheets.iter_mut().enumerate() {
+        let present: std::collections::HashSet<_> = sheet
+            .cells
+            .iter()
+            .map(|cell| (cell.row, cell.column))
+            .collect();
+        let missing = formats
+            .iter()
+            .filter(|((sheet, ..), format)| *sheet == index && **format != CellFormat::default())
+            .map(|((_, row, column), _)| (*row, *column))
+            .filter(|cell| !present.contains(cell));
+        for (row, column) in missing {
+            sheet.row_count = sheet.row_count.max(row + 1);
+            sheet.column_count = sheet.column_count.max(column + 1);
+            sheet.cells.push(crate::xlsx::SpreadsheetCell {
+                row,
+                column,
+                value: String::new(),
+            });
+        }
+    }
+    sheets
 }
 
 fn escaped(value: &str) -> Result<String, DocxError> {

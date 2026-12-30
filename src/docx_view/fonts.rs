@@ -126,6 +126,12 @@ const FACES: [Face; 11] = [
     },
 ];
 
+/// Windows need not be on drive C.
+pub(crate) fn system_fonts() -> std::path::PathBuf {
+    let windows = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir"));
+    Path::new(&windows.unwrap_or_else(|| r"C:\Windows".into())).join("Fonts")
+}
+
 /// Unknown fonts fall back to a serif or sans-serif face, never to nothing.
 pub(crate) fn face(name: &str) -> &'static Face {
     let name = name.trim().to_lowercase();
@@ -212,7 +218,7 @@ pub(crate) fn ensure_document_fonts(ctx: &egui::Context, model: &DocumentModel) 
                 continue;
             }
             attempted[face_index][style] = true;
-            let path = Path::new(r"C:\Windows\Fonts").join(face.files[style]);
+            let path = system_fonts().join(face.files[style]);
             let Ok(bytes) = std::fs::read(path) else {
                 continue;
             };

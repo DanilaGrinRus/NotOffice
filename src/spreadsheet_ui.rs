@@ -628,7 +628,8 @@ impl SpreadsheetDocument {
 
     /// Every selected cell: a row, a column, a range or the active cell.
     fn selected_cells(&self) -> Vec<(usize, usize)> {
-        const MAX_SELECTED_CELLS: usize = 100_000;
+        // More than a workbook may be saved with.
+        const MAX_SELECTED_CELLS: usize = 500_000;
         let Some(sheet) = self.selected_sheet() else {
             return Vec::new();
         };

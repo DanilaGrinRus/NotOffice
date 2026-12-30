@@ -10,6 +10,89 @@ use crate::docx::{
 use crate::docx_style::ListCounters;
 use std::collections::HashSet;
 
+impl ParagraphOrigin {
+    /// Neighbours can be joined when their source elements are siblings with
+    /// nothing but markers between them and neither one closes a section.
+    fn can_join(&self, next: &Self) -> bool {
+        self.group == next.group && !self.section_end && !next.section_end
+    }
+}
+
+impl Paragraph {
+    /// Take over the content of the following paragraph.
+    fn append(&mut self, next: Self) {
+        // An empty line in front of text disappears together with its look.
+        let has_text = |paragraph: &Self| paragraph.fragments.iter().any(|f| !f.text.is_empty());
+        if !has_text(self) && has_text(&next) {
+            self.alignment = next.alignment;
+            self.layout = next.layout;
+            self.origin.props = next.origin.props;
+            self.origin.size = next.origin.size;
+            self.origin.format = next.origin.format;
+        }
+        self.origin.heads.extend(next.origin.heads);
+        self.fragments.extend(next.fragments);
+    }
+
+    /// Cut the paragraph in two and return the second half.
+    fn split_off(&mut self, offset: usize, key: usize, owners: &[usize]) -> Self {
+        let boundary = if offset >= self.len_chars() {
+            self.fragments.len()
+        } else {
+            self.split_at(offset)
+        };
+        let mut fragments = self.fragments.split_off(boundary);
+        if fragments.is_empty() {
+            // Typing on continues with the same character formatting, as new
+            // text behind everything that belongs to this paragraph.
+            fragments.extend(self.fragments.last().cloned().map(|mut last| {
+                last.text.clear();
+                if last.id != INSERTED {
+                    last.look = Some(last.id);
+                    last.id = INSERTED;
+                }
+                last
+            }));
+        }
+        // Source paragraphs that start after the cut belong to the second half.
+        let kept_until = self
+            .fragments
+            .iter()
+            .rev()
+            .find(|fragment| fragment.id != INSERTED)
+            .and_then(|fragment| owners.get(fragment.id).copied())
+            .or_else(|| {
+                let first = self.origin.heads.first().copied();
+                first.filter(|_| !self.origin.cut)
+            });
+        let kept = self
+            .origin
+            .heads
+            .iter()
+            .take_while(|index| kept_until.is_some_and(|until| **index <= until))
+            .count();
+        let heads = self.origin.heads.split_off(kept);
+        let mut layout = self.layout.clone();
+        layout.page_break_before = false;
+        if layout.contextual {
+            self.layout.after = 0;
+            layout.before = 0;
+        }
+        Self {
+            fragments,
+            page_break_after: false,
+            alignment: self.alignment,
+            layout,
+            key,
+            origin: ParagraphOrigin {
+                heads,
+                cut: true,
+                ..self.origin.clone()
+            },
+        }
+    }
+}
+
 impl DocumentModel {
     /// Lists of neighbouring paragraphs: the body between tables, every cell.
     fn containers(&self) -> impl Iterator<Item = Vec<usize>> + '_ {
@@ -45,14 +128,9 @@ impl DocumentModel {
         })
     }
 
-    /// Paragraphs can be joined when their source elements are siblings with
-    /// nothing but markers between them and neither one closes a section.
     fn can_join(&self, first: usize, second: usize) -> bool {
         let (a, b) = (&self.paragraphs[first], &self.paragraphs[second]);
-        self.neighbour(first, true) == Some(second)
-            && a.origin.group == b.origin.group
-            && !a.origin.section_end
-            && !b.origin.section_end
+        self.neighbour(first, true) == Some(second) && a.origin.can_join(&b.origin)
     }
 
     fn update_indexes(&mut self, update: impl Fn(&mut Vec<usize>)) {
@@ -87,101 +165,73 @@ impl DocumentModel {
             paragraph: first,
             offset: self.paragraphs[first].len_chars(),
         };
-        let tail = self.paragraphs.remove(second);
-        self.update_indexes(|list| {
-            list.retain(|index| *index != second);
+        self.join_all(&[vec![first, second]]);
+        Some(joint)
+    }
+
+    /// Join everything a deletion emptied between two paragraphs.
+    pub(crate) fn join_range(&mut self, first: usize, last: usize) {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for list in self.containers() {
+            let mut group: Vec<usize> = Vec::new();
             for index in list {
-                *index -= usize::from(*index > second);
+                if !(first..=last).contains(&index) {
+                    continue;
+                }
+                let joins = group.last().is_some_and(|previous| {
+                    self.paragraphs[*previous]
+                        .origin
+                        .can_join(&self.paragraphs[index].origin)
+                });
+                if !joins {
+                    groups.push(std::mem::take(&mut group));
+                }
+                group.push(index);
+            }
+            groups.push(group);
+        }
+        groups.retain(|group| group.len() > 1);
+        self.join_all(&groups);
+    }
+
+    /// Merge each group of neighbours into its first paragraph, renumbering
+    /// the document once however many there are.
+    fn join_all(&mut self, groups: &[Vec<usize>]) {
+        if groups.is_empty() {
+            return;
+        }
+        let mut target: Vec<usize> = (0..self.paragraphs.len()).collect();
+        for group in groups {
+            for index in &group[1..] {
+                target[*index] = group[0];
+            }
+        }
+        let mut position = vec![usize::MAX; target.len()];
+        let mut kept: Vec<Paragraph> = Vec::with_capacity(target.len());
+        for (index, paragraph) in std::mem::take(&mut self.paragraphs).into_iter().enumerate() {
+            if target[index] == index {
+                position[index] = kept.len();
+                kept.push(paragraph);
+            } else {
+                kept[position[target[index]]].append(paragraph);
+            }
+        }
+        for group in groups {
+            kept[position[group[0]]].merge_fragments();
+        }
+        self.paragraphs = kept;
+        self.update_indexes(|list| {
+            list.retain(|index| position[*index] != usize::MAX);
+            for index in list {
+                *index = position[*index];
             }
         });
-        let head = &mut self.paragraphs[first];
-        // An empty line in front of text disappears together with its look.
-        if joint.offset == 0 && tail.len_chars() > 0 {
-            head.alignment = tail.alignment;
-            head.layout = tail.layout;
-            head.origin.props = tail.origin.props;
-            head.origin.size = tail.origin.size;
-            head.origin.format = tail.origin.format;
-        }
-        head.origin.heads.extend(tail.origin.heads);
-        head.fragments.extend(tail.fragments);
-        head.merge_fragments();
         self.structure_changed();
-        Some(joint)
     }
 
     /// Start a new paragraph at the position. Returns the caret in it.
     pub fn split_paragraph(&mut self, at: DocPosition) -> DocPosition {
-        let Some(head) = self.paragraphs.get_mut(at.paragraph) else {
-            return at;
-        };
-        if head.origin.section_end {
-            // The section break belongs to the end of this paragraph; a line
-            // break keeps it in place.
-            return self.replace_range(at, at, "\n");
-        }
-        let boundary = head.split_at(at.offset);
-        let mut fragments = head.fragments.split_off(boundary);
-        if fragments.is_empty() {
-            // Typing on continues with the same character formatting.
-            fragments.extend(head.fragments.last().cloned().map(|mut last| {
-                last.text.clear();
-                last
-            }));
-        }
-        // Source paragraphs that start after the cut belong to the second half.
-        let kept_until = head
-            .fragments
-            .iter()
-            .rev()
-            .find(|fragment| fragment.id != INSERTED)
-            .and_then(|fragment| self.text_owners.get(fragment.id).copied())
-            .or_else(|| {
-                let first = head.origin.heads.first().copied();
-                first.filter(|_| !head.origin.cut)
-            });
-        let kept = head
-            .origin
-            .heads
-            .iter()
-            .take_while(|index| kept_until.is_some_and(|until| **index <= until))
-            .count();
-        let heads = head.origin.heads.split_off(kept);
-        let mut layout = head.layout.clone();
-        layout.page_break_before = false;
-        if layout.contextual {
-            head.layout.after = 0;
-            layout.before = 0;
-        }
-        self.next_key = self.next_key.max(self.paragraphs.len()) + 1;
-        let head = &self.paragraphs[at.paragraph];
-        let tail = Paragraph {
-            fragments,
-            page_break_after: false,
-            alignment: head.alignment,
-            layout,
-            key: self.next_key,
-            origin: ParagraphOrigin {
-                heads,
-                cut: true,
-                ..head.origin.clone()
-            },
-        };
-        let index = at.paragraph + 1;
-        self.paragraphs.insert(index, tail);
-        self.update_indexes(|list| {
-            for index in list.iter_mut() {
-                *index += usize::from(*index > at.paragraph);
-            }
-            if let Some(position) = list.iter().position(|index| *index == at.paragraph) {
-                list.insert(position + 1, index);
-            }
-        });
-        self.structure_changed();
-        DocPosition {
-            paragraph: index,
-            offset: 0,
-        }
+        self.insert_paragraphs(at, at, "\n")
     }
 
     /// Put text in place of the selection, starting a paragraph at every line
@@ -193,21 +243,53 @@ impl DocumentModel {
         text: &str,
     ) -> DocPosition {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut lines = text.split('\n');
-        let mut caret = self.replace_range(start, end, lines.next().unwrap_or_default());
-        for line in lines {
-            caret = self.split_paragraph(caret);
-            caret = self.replace_range(caret, caret, line);
+        let single = !text.contains('\n');
+        let indivisible = self
+            .paragraphs
+            .get(start.paragraph)
+            .is_none_or(|paragraph| paragraph.origin.section_end || paragraph.origin.solid);
+        if single || indivisible {
+            // The section break belongs to the end of its paragraph; line
+            // breaks keep it in place.
+            return self.replace_range(start, end, &text);
         }
-        caret
-    }
-
-    /// Join everything a deletion emptied between two paragraphs.
-    pub(crate) fn join_range(&mut self, first: usize, last: usize) {
-        for index in (first + 1..=last.min(self.paragraphs.len().saturating_sub(1))).rev() {
-            if let Some(previous) = self.neighbour(index, false).filter(|at| *at >= first) {
-                self.join_paragraphs(previous, index);
+        let mut lines = text.split('\n');
+        let caret = self.replace_range(start, end, lines.next().unwrap_or_default());
+        self.next_key = self.next_key.max(self.paragraphs.len());
+        let mut added: Vec<Paragraph> = Vec::new();
+        let mut cut = caret.offset;
+        let mut offset = 0;
+        for line in lines {
+            self.next_key += 1;
+            let key = self.next_key;
+            let owners = self.text_owners.clone();
+            let head = added
+                .last_mut()
+                .unwrap_or(&mut self.paragraphs[caret.paragraph]);
+            let mut tail = head.split_off(cut, key, &owners);
+            let length = tail.len_chars();
+            let rest = tail.text();
+            tail.set_text(&format!("{line}{rest}"));
+            // Characters that XML forbids were left out.
+            offset = tail.len_chars() - length;
+            cut = offset;
+            added.push(tail);
+        }
+        let first = caret.paragraph;
+        let count = added.len();
+        self.paragraphs.splice(first + 1..first + 1, added);
+        self.update_indexes(|list| {
+            for index in list.iter_mut() {
+                *index += if *index > first { count } else { 0 };
             }
+            if let Some(position) = list.iter().position(|index| *index == first) {
+                list.splice(position + 1..position + 1, first + 1..=first + count);
+            }
+        });
+        self.structure_changed();
+        DocPosition {
+            paragraph: first + count,
+            offset,
         }
     }
 
@@ -219,23 +301,9 @@ impl DocumentModel {
                 .iter()
                 .rposition(|paragraph| paragraph.fragments.iter().any(|f| f.id == id));
         }
-        let mut index = self
-            .paragraphs
+        self.paragraphs
             .iter()
-            .position(|paragraph| paragraph.origin.heads.contains(&anchor.paragraph))?;
-        // Paragraphs made at the very start of the source one precede it.
-        while self.paragraphs[index]
-            .fragments
-            .iter()
-            .all(|fragment| fragment.id == INSERTED)
-            && self
-                .paragraphs
-                .get(index + 1)
-                .is_some_and(|next| next.origin.cut)
-        {
-            index += 1;
-        }
-        Some(index)
+            .position(|paragraph| paragraph.origin.heads.contains(&anchor.paragraph))
     }
 
     fn structure_changed(&mut self) {

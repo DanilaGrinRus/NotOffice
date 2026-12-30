@@ -242,6 +242,7 @@ mod tests {
                         font_size_half_points: None,
                         format: Default::default(),
                         style: Default::default(),
+                        look: None,
                     })
                     .collect(),
                 ..Default::default()

@@ -172,6 +172,8 @@ struct NotOfficeApp {
     recent_paths: Vec<PathBuf>,
     zoom: f32,
     status: String,
+    /// Window title already sent to the system.
+    shown_title: String,
     docx_selection: Option<DocxSelection>,
     /// Anchor of a drag that started in a DOCX paragraph.
     docx_drag: Option<DocPosition>,
@@ -307,6 +309,7 @@ impl Default for NotOfficeApp {
             recent_paths: load_recent_paths(),
             zoom: saved_zoom,
             status: String::new(),
+            shown_title: String::new(),
             docx_selection: None,
             docx_drag: None,
             docx_refocus: false,
@@ -1482,12 +1485,20 @@ impl NotOfficeApp {
     }
 
     fn handle_docx_selection_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.decision_pending()
-            || self.docx.is_none()
-            || self.search_focus_requested
-            || self.toolbar_text_field_is_focused(ctx)
-        {
+        if self.decision_pending() || self.search_focus_requested {
             return;
+        }
+        // Any other field, such as zoom or margins, keeps its own keys: a
+        // selected document must not be replaced by a number typed there.
+        let Some(package) = self.docx.as_ref() else {
+            return;
+        };
+        if let Some(focused) = ctx.memory(|memory| memory.focused()) {
+            let generation = self.docx_editor_generation;
+            let mut paragraphs = package.model.paragraphs.iter();
+            if !paragraphs.any(|paragraph| docx_editor_id(generation, paragraph.key) == focused) {
+                return;
+            }
         }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
             self.select_all_docx();
@@ -1497,7 +1508,6 @@ impl NotOfficeApp {
         };
         let model = &package.model;
         let selection = selection.clamped(model);
-        // Keys belong to the document only while its own editor has the focus.
         let spans = selection.spans && !selection.is_empty();
         let in_editor = model
             .paragraphs
@@ -2529,6 +2539,8 @@ impl NotOfficeApp {
     }
 
     fn finish_open(&mut self, path: &Path, description: &str) {
+        self.docx_typing = None;
+        self.text_typing = None;
         if !self.text_fallback_open
             && !matches!(
                 file_ops::document_kind(path),
@@ -3087,6 +3099,13 @@ impl NotOfficeApp {
         let Some(before) = before else {
             return;
         };
+        // Typing in a cell that has not been closed yet is an earlier step.
+        if let Some(typing) = self.workbook_edit_before.take() {
+            if typing != before {
+                push_bounded(&mut self.workbook_undo, typing);
+                self.workbook_redo.clear();
+            }
+        }
         let Some(after) = self.workbook_snapshot() else {
             return;
         };
@@ -5576,7 +5595,13 @@ impl NotOfficeApp {
             });
         }
         self.show_cell_edit_dialog(ctx);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
+        // Every command makes egui draw another frame, so an unchanged title sent
+        // each time would keep the processor busy forever.
+        let title = self.window_title();
+        if self.shown_title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.shown_title = title;
+        }
     }
 }
 

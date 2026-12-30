@@ -58,27 +58,76 @@ impl Default for TextFormat {
 
 impl TextFormat {
     fn detect(bytes: &[u8]) -> Self {
-        use encoding_rs::{Encoding, IBM866, UTF_8, WINDOWS_1251};
+        use encoding_rs::{Encoding, UTF_8};
         let (encoding, bom) = match Encoding::for_bom(bytes) {
             Some((encoding, _)) => (encoding, true),
             None if std::str::from_utf8(bytes).is_ok() => (UTF_8, false),
-            // Old Russian files carry no mark. Cyrillic letters of the DOS code
-            // page start at 0x80, those of the Windows one at 0xC0.
-            None => {
-                let dos = bytes.iter().filter(|b| (0x80..=0xaf).contains(*b)).count();
-                let windows = bytes.iter().filter(|b| **b >= 0xc0).count();
-                (if dos > windows { IBM866 } else { WINDOWS_1251 }, false)
-            }
+            None => (Self::guess_code_page(bytes), false),
         };
         let crlf = if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
             encoding.decode(bytes).0.contains("\r\n")
         } else {
-            bytes.windows(2).any(|pair| pair == b"\r\n")
+            // In a file with mixed line ends the prevailing kind wins.
+            let pairs = bytes.windows(2).filter(|pair| *pair == b"\r\n").count();
+            let feeds = bytes.iter().filter(|byte| **byte == b'\n').count();
+            pairs > 0 && pairs * 2 >= feeds
         };
         Self {
             encoding,
             bom,
             crlf,
+        }
+    }
+
+    /// Old files carry no mark of their code page. Russian text shows itself by
+    /// neighbouring Cyrillic letters, Western text by single accented letters
+    /// among Latin ones. Signs such as « or № say nothing.
+    fn guess_code_page(bytes: &[u8]) -> &'static encoding_rs::Encoding {
+        use encoding_rs::{IBM866, WINDOWS_1251, WINDOWS_1252};
+        let cyrillic = |c: char| ('А'..='я').contains(&c) || matches!(c, 'Ё' | 'ё');
+        // Pairs that occur in real words: the second letter is lower case, or
+        // both are capitals.
+        let words = |encoding: &'static encoding_rs::Encoding| {
+            let text = encoding.decode_without_bom_handling(bytes).0;
+            let next = text.chars().skip(1);
+            text.chars()
+                .zip(next)
+                .filter(|(a, b)| {
+                    cyrillic(*a)
+                        && cyrillic(*b)
+                        && (b.is_lowercase() || (a.is_uppercase() && a != b))
+                })
+                .count()
+        };
+        // A dash or a number sign standing alone and a quote closing a word are
+        // Windows typography; the DOS page has letters and lines there.
+        let before = |index: usize| index.checked_sub(1).map_or(b' ', |at| bytes[at]);
+        let after = |index: usize| bytes.get(index + 1).copied().unwrap_or(b' ');
+        let signs = bytes
+            .iter()
+            .enumerate()
+            .filter(|(index, byte)| match byte {
+                0x96 | 0x97 | 0xb9 | 0x85 => {
+                    before(*index) == b' ' && !after(*index).is_ascii_graphic()
+                }
+                0xbb => before(*index) >= 0xc0,
+                _ => false,
+            })
+            .count();
+        let (windows, dos) = (words(WINDOWS_1251) + 2 * signs, words(IBM866));
+        let accented = bytes
+            .windows(2)
+            .filter(|pair| {
+                (pair[0].is_ascii_alphabetic() && pair[1] >= 0xc0)
+                    || (pair[0] >= 0xc0 && pair[1].is_ascii_lowercase())
+            })
+            .count();
+        if accented > windows.max(dos) {
+            WINDOWS_1252
+        } else if dos > windows {
+            IBM866
+        } else {
+            WINDOWS_1251
         }
     }
 
@@ -324,10 +373,23 @@ impl TextDocument {
             Ok(())
         };
         check()?;
+        if self.text.contains('\r') {
+            // Pasted line ends; the file keeps its own kind.
+            self.text = self.text.replace("\r\n", "\n").replace('\r', "\n");
+        }
         let bytes = if kind == TextKind::Rtf {
             encode_rtf(&self.text).into_bytes()
         } else {
-            self.format.encode(&self.text)
+            let bytes = self.format.encode(&self.text);
+            if decode(kind, &bytes).is_ok_and(|text| text == self.text) {
+                bytes
+            } else {
+                // Too little text to tell one old code page from another when
+                // the file is opened again. UTF-8 is never mistaken.
+                self.format.encoding = encoding_rs::UTF_8;
+                self.format.bom = false;
+                self.format.encode(&self.text)
+            }
         };
         if bytes.len() > LIMIT {
             return Err(DocxError::ResourceLimit(
@@ -415,21 +477,38 @@ struct RtfState {
     skip: bool,
     uc: usize,
     page: u16,
+    /// Inside the font table.
+    fonts: bool,
+    font: Option<i32>,
 }
 fn decode_rtf(bytes: &[u8]) -> Result<String, DocxError> {
     let invalid = || DocxError::InvalidPackage("invalid or unsupported basic RTF".into());
     if !bytes.starts_with(b"{\\rtf") {
         return Err(invalid());
     }
-    // Many programs declare the Western code page but mark the font as Russian.
-    let russian_font = bytes.windows(12).any(|part| part == b"\\fcharset204");
+    // The character set of the font in use wins over the code page: a document
+    // may be declared Western and still be written in a Russian font.
+    let mut charsets = std::collections::HashMap::<i32, i32>::new();
+    let mut default_font = 0;
     let mut state = RtfState {
         skip: false,
         uc: 1,
         page: 1252,
+        fonts: false,
+        font: None,
     };
-    let encoding_of = |state: RtfState| match state.page {
-        1252 if russian_font => encoding_rs::WINDOWS_1251,
+    let page_of =
+        |state: RtfState, charsets: &std::collections::HashMap<i32, i32>, default| match charsets
+            .get(&state.font.unwrap_or(default))
+        {
+            Some(204) => 1251,
+            Some(238) => 1250,
+            Some(161) => 1253,
+            Some(162) => 1254,
+            Some(186) => 1257,
+            _ => state.page,
+        };
+    let encoding_of = |page: u16| match page {
         1251 => encoding_rs::WINDOWS_1251,
         866 => encoding_rs::IBM866,
         1250 => encoding_rs::WINDOWS_1250,
@@ -479,7 +558,8 @@ fn decode_rtf(bytes: &[u8]) -> Result<String, DocxError> {
                     let value = u8::from_str_radix(s, 16).map_err(|_| invalid())?;
                     at += 2;
                     let data = [value];
-                    let (s, _) = encoding_of(state).decode_without_bom_handling(&data);
+                    let (s, _) = encoding_of(page_of(state, &charsets, default_font))
+                        .decode_without_bom_handling(&data);
                     emit(&mut out, state, &mut fallback, &s);
                     continue;
                 }
@@ -527,7 +607,16 @@ fn decode_rtf(bytes: &[u8]) -> Result<String, DocxError> {
                     "fonttbl" | "colortbl" | "stylesheet" | "info" | "pict" | "object"
                     | "objdata" | "datastore" | "themedata" | "fldinst" | "header" | "footer"
                     | "filetbl" | "revtbl" | "listtable" | "listoverridetable" | "generator" => {
-                        state.skip = true
+                        state.skip = true;
+                        state.fonts = word == "fonttbl";
+                    }
+                    "f" if number.is_some() => state.font = number,
+                    "deff" => default_font = number.unwrap_or(0),
+                    "plain" => state.font = None,
+                    "fcharset" if state.fonts => {
+                        if let (Some(font), Some(charset)) = (state.font, number) {
+                            charsets.insert(font, charset);
+                        }
                     }
                     "ansicpg" => {
                         let n = number.ok_or_else(invalid)?;
@@ -574,7 +663,8 @@ fn decode_rtf(bytes: &[u8]) -> Result<String, DocxError> {
                     continue;
                 }
                 let data = [value];
-                let (s, _) = encoding_of(state).decode_without_bom_handling(&data);
+                let (s, _) = encoding_of(page_of(state, &charsets, default_font))
+                    .decode_without_bom_handling(&data);
                 emit(&mut out, state, &mut fallback, &s);
             }
         }
@@ -686,6 +776,30 @@ mod tests {
         edited(utf16(u16::to_le_bytes), "UTF-16LE");
         edited(utf16(u16::to_be_bytes), "UTF-16BE");
 
+        // Western text, and Russian text with more signs than letters.
+        let named = |bytes: &[u8]| TextFormat::detect(bytes).encoding_name();
+        assert_eq!(
+            named(&encoding_rs::WINDOWS_1252.encode("Un café crème, déjà vu").0),
+            "windows-1252"
+        );
+        let signs = "«» — № … «» — 1\u{a0}000 «да»";
+        assert_eq!(
+            named(&encoding_rs::WINDOWS_1251.encode(signs).0),
+            "windows-1251"
+        );
+        assert_eq!(named(&encoding_rs::IBM866.encode("ПРИВЕТ, Мир").0), "CP866");
+        assert!(!TextFormat::detect("а\nб\nв\r\n".as_bytes()).crlf);
+
+        // One letter fits several code pages; it must still be saved safely.
+        std::fs::write(&path, encoding_rs::WINDOWS_1251.encode("Текст").0).unwrap();
+        let mut document = TextDocument::open(&path).unwrap();
+        document.text = "Ё".into();
+        document.save(&path).unwrap();
+        assert_eq!(TextDocument::open(&path).unwrap().text, "Ё");
+        document.text = "а\r\nб\rв".into();
+        document.save(&path).unwrap();
+        assert_eq!(TextDocument::open(&path).unwrap().text, "а\nб\nв");
+
         std::fs::write(&path, encoding_rs::WINDOWS_1251.encode("Текст").0).unwrap();
         let mut document = TextDocument::open(&path).unwrap();
         document.text.push('🙂');
@@ -697,6 +811,9 @@ mod tests {
     fn rtf_with_a_russian_font_ignores_the_western_code_page() {
         let bytes = br"{\rtf1\ansi\ansicpg1252{\fonttbl{\f0\fcharset204 Arial;}}\f0 \'cf\'f0\'e8}";
         assert_eq!(decode_rtf(bytes).unwrap(), "При");
+        // Word lists Cyrillic variants in the font table of every document.
+        let western = br"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fcharset0 Times;}{\f7\fcharset204 Times Cyr;}}caf\'e9 {\f7 \'e4\'e0} \'e9}";
+        assert_eq!(decode_rtf(western).unwrap(), "café да é");
     }
 
     #[test]
